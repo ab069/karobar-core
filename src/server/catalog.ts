@@ -43,7 +43,7 @@ export function catalogRoutes(app: FastifyInstance, sql: Db): void {
       await tx`update settings set ${tx(body)}`;
       await audit(tx, req.me.id, "settings.update", null, body);
     });
-    return body satisfies Settings;
+    return getSettings(sql);
   });
 
   // shortcut: sends the whole catalogue so search and scanning are instant, page it past about 10,000 items
