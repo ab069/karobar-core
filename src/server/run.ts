@@ -6,7 +6,7 @@ import { connect, migrate } from "./db.ts";
 import { createServer, type ServerOptions } from "./index.ts";
 
 /** What makes one product different from another, shared by its server, its owner setup and its tests. */
-export type Product = Pick<ServerOptions, "webRoot" | "migrations" | "roles" | "routes" | "onSale">;
+export type Product = Pick<ServerOptions, "webRoot" | "migrations" | "roles" | "routes" | "onSale" | "customers">;
 
 function databaseUrl() {
   const url = process.env.DATABASE_URL;

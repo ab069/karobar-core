@@ -8,7 +8,7 @@ import { z } from "zod";
 import { mergeRoles, type Roles } from "../shared/index.ts";
 import { authRoutes, protectRoutes } from "./auth.ts";
 import { catalogRoutes } from "./catalog.ts";
-import { customerRoutes } from "./customers.ts";
+import { customerRoutes, type CustomerReach } from "./customers.ts";
 import { connect, migrate, type Db } from "./db.ts";
 import { AppError, explain } from "./errors.ts";
 import { printRoutes } from "./printing.ts";
@@ -19,7 +19,7 @@ import { shiftRoutes } from "./shifts.ts";
 export { createOwner } from "./auth.ts";
 export { createItem, itemColumns, updateItem } from "./catalog.ts";
 export { dayRange, getSettings, idParam, inDays, MAX_MONEY, money, visibleBranch } from "./common.ts";
-export { lockCustomer, takePayment, type CustomerPayment } from "./customers.ts";
+export { lockCustomer, takePayment, type CustomerPayment, type CustomerReach } from "./customers.ts";
 export { audit, connect, migrate, type Db, type Tx } from "./db.ts";
 export { alreadySaved, AppError, explain, notFound } from "./errors.ts";
 export { createOwnerFromTerminal, serve, type Product } from "./run.ts";
@@ -42,6 +42,8 @@ export interface ServerOptions {
   roles?: Roles;
   /** Runs in the transaction of every sale or refund made at the till. */
   onSale?: OnSale;
+  /** Set it when branches must not see each other's customers. */
+  customers?: CustomerReach;
   logger?: boolean;
 }
 
@@ -77,6 +79,9 @@ export async function createServer(options: ServerOptions): Promise<{ app: Fasti
       return send(400, "invalid", explain(error));
     }
     if ("code" in error && error.code === "23505") return send(409, "duplicate", "That name, code or barcode is already in use");
+    // A rule a product keeps in the database itself: raise exception '...' using errcode = 'KB409'
+    if ("code" in error && error.code === "KB409") return send(409, "refused", error.message);
+    if ("code" in error && error.code === "23P01") return send(409, "overlap", "This overlaps something already saved. Load the page again and check the dates.");
     if ("code" in error && error.code === "23503") return send(409, "missing", "Something this refers to does not exist");
     // The database could not hold a value: a sum beyond its range, or a character text can't contain.
     if ("code" in error && /^22...$/.test(error.code ?? "")) return send(400, "invalid", "A number is too large, or a text has a character that can't be saved");
@@ -95,8 +100,8 @@ export async function createServer(options: ServerOptions): Promise<{ app: Fasti
   });
   authRoutes(app, sql, options.secureCookies, roles);
   catalogRoutes(app, sql);
-  customerRoutes(app, sql);
-  salesRoutes(app, sql, options.onSale);
+  customerRoutes(app, sql, options.customers);
+  salesRoutes(app, sql, options.onSale, options.customers);
   shiftRoutes(app, sql);
   reportRoutes(app, sql);
   printRoutes(app, sql);

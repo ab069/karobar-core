@@ -47,11 +47,11 @@ export async function createItem(tx: Tx, me: Me, input: unknown): Promise<Item> 
 
 /** Changes an item. Like createItem, for products to call with their own details. */
 export async function updateItem(tx: Tx, me: Me, id: string, input: unknown): Promise<Item> {
-  const body = z.object({ ...itemFields, active: z.boolean() }).partial()
-    .refine((b) => Object.keys(b).length > 0, "Nothing to change").parse(input);
+  const body = z.object({ ...itemFields, active: z.boolean() }).partial().parse(input);
   const columns = itemColumns(tx, me.branchId);
   const [before] = await tx<Item[]>`select ${columns} from items where id = ${id} for update`;
   if (!before) throw notFound("Item");
+  if (Object.keys(body).length === 0) return before; // only the product's own details changed
   const [after] = await tx<Item[]>`update items set ${tx(body)} where id = ${id} returning ${columns}`;
   const was = Object.fromEntries(Object.keys(body).map((k) => [k, before[k as keyof Item]]));
   await audit(tx, me.id, "item.update", id, { from: was, to: body });

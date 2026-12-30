@@ -6,7 +6,7 @@ import {
   type Me, type Payment, type PaymentMethod, type Sale, type SaleLine, type SaleSummary,
 } from "../shared/index.ts";
 import { dayRange, getSettings, idParam, inDays, MAX_MONEY, money, visibleBranch } from "./common.ts";
-import { lockCustomer } from "./customers.ts";
+import { lockCustomer, mustReach, type CustomerReach } from "./customers.ts";
 import { audit, type Db, type Tx } from "./db.ts";
 import { AppError, notFound } from "./errors.ts";
 import { openShift } from "./shifts.ts";
@@ -170,7 +170,7 @@ export async function charge(tx: Tx, me: Me, input: Charge): Promise<{ sale: Sal
 /** Runs inside the transaction of every new sale or refund made at the till. Throw an AppError to stop it. */
 export type OnSale = (tx: Tx, sale: Sale, context: { me: Me; extra: unknown }) => Promise<void>;
 
-export function salesRoutes(app: FastifyInstance, sql: Db, onSale?: OnSale): void {
+export function salesRoutes(app: FastifyInstance, sql: Db, onSale?: OnSale, reach?: CustomerReach): void {
   /** Sales in a branch this person may look after. */
   const inReach = (me: Me) => { const at = visibleBranch(me); return at ? sql`and branch_id = ${at}` : sql``; };
 
@@ -181,6 +181,7 @@ export function salesRoutes(app: FastifyInstance, sql: Db, onSale?: OnSale): voi
       extra: z.unknown().optional(),
     }).parse(req.body);
     const sale = await sql.begin(async (tx) => {
+      if (body.customerId) await mustReach(tx, req.me, body.customerId, reach);
       const done = await charge(tx, req.me, { ...body, settles: extra ?? null });
       if (done.isNew && onSale) await onSale(tx, done.sale, { me: req.me, extra });
       return done.sale;

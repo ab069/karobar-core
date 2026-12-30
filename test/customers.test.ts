@@ -49,6 +49,24 @@ describe("selling on account", () => {
     expect(await owes(imran.id)).toBe(50_000);
   });
 
+  it("keeps customers inside their branch when a product asks for it", async () => {
+    const own = await openShop({ customers: (sql, me) => sql`customers.note = '' or customers.note = ${me.role}` });
+    try {
+      const [boss, till] = [await own.as("manager"), await own.as("cashier")];
+      await till("POST", "/api/shift/open", { openingFloat: 0 });
+      const make = async (note: string) => (await boss("POST", "/api/customers", { id: randomUUID(), name: "Imran", note })).body.id as string;
+      const [mine, theirs] = [await make("cashier"), await make("manager")];
+      const tea = await own.item();
+      const buy = (customerId: string) => till("POST", "/api/sales", sale(tea, 1_000, 10_000, { customerId }));
+      expect((await till("GET", "/api/customers?q=Imran")).body.map((c: { id: string }) => c.id)).toEqual([mine]);
+      const all = (id: string) => Promise.all([till("GET", `/api/customers/${id}`), till("PATCH", `/api/customers/${id}`, { phone: "1" }), till("POST", `/api/customers/${id}/payments`, pay(100)), buy(id)]);
+      expect((await all(mine)).map((r) => r.status)).toEqual([200, 200, 201, 201]);
+      expect((await all(theirs)).map((r) => r.status)).toEqual([404, 404, 404, 404]);
+    } finally {
+      await own.close();
+    }
+  });
+
   it("does not sell to a customer who was removed", async () => {
     const [tea, imran] = [await shop.item(), await customer()];
     await manager("PATCH", `/api/customers/${imran.id}`, { active: false });
@@ -71,6 +89,17 @@ describe("selling on account", () => {
     expect((await manager("POST", `/api/sales/${sold.id}/refund`, { ...back, method: "cash" })).body.code).toBe("not_paid");
     expect((await manager("POST", `/api/sales/${sold.id}/refund`, { ...back, method: "account" })).status).toBe(201);
     expect(await owes(imran.id)).toBe(10_000);
+  });
+
+  it("takes no advance for a customer who was removed, but still answers a retry", async () => {
+    const gone = await customer();
+    const paid = { id: randomUUID(), method: "cash", amount: 5_000 };
+    const url = `/api/customers/${gone.id}`;
+    await cashier("POST", `${url}/payments`, paid);
+    await manager("POST", `${url}/payments`, { id: randomUUID(), method: "bank", amount: -5_000 });
+    await manager("PATCH", url, { active: false });
+    expect((await cashier("POST", `${url}/payments`, paid)).status).toBe(201);
+    expect((await cashier("POST", `${url}/payments`, { ...paid, id: randomUUID() })).body.code).toBe("customer_removed");
   });
 
   it("keeps corrections, credit limits and paying out for managers", async () => {

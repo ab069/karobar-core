@@ -1,4 +1,5 @@
 import type { FastifyInstance } from "fastify";
+import type { Fragment } from "postgres";
 import { z } from "zod";
 import { can, type Customer, type CustomerEntry, type Me } from "../shared/index.ts";
 import { idParam, money } from "./common.ts";
@@ -7,6 +8,16 @@ import { alreadySaved, AppError, notFound } from "./errors.ts";
 import { openShift } from "./shifts.ts";
 
 const columns = (sql: Db | Tx) => sql`id, name, phone, address, note, credit_limit, active, customer_balance(id) as balance`;
+
+/** A condition on `customers.id`: which customers this person may see, change and sell to. Without one, every branch shares them all. */
+export type CustomerReach = (sql: Db | Tx, me: Me) => Fragment;
+
+/** Answers "not found" for a customer this person may not reach. */
+export async function mustReach(sql: Db | Tx, me: Me, id: string, reach?: CustomerReach): Promise<void> {
+  if (!reach) return;
+  const [found] = await sql`select 1 from customers where id = ${id} and (${reach(sql, me)})`;
+  if (!found) throw notFound("Customer");
+}
 
 /** Reads a customer and holds their balance still until the transaction ends. */
 export async function lockCustomer(tx: Tx, id: string): Promise<Customer> {
@@ -41,6 +52,10 @@ export async function takePayment(tx: Tx, me: Me, input: CustomerPayment): Promi
   if ((input.method === "adjust" || input.amount < 0) && !can(me, "customers.manage")) {
     throw new AppError(403, "forbidden", "Your role does not allow this");
   }
+  // Credit on an account that no list shows would be lost.
+  if (!customer.active && input.amount > Math.max(0, customer.balance)) {
+    throw new AppError(409, "customer_removed", "This customer was removed, so their account can't take money in advance");
+  }
   if (input.method !== "adjust" && input.amount < 0 && customer.balance > input.amount) {
     throw new AppError(409, "no_advance", "You can only pay back money the customer paid in advance");
   }
@@ -51,14 +66,14 @@ export async function takePayment(tx: Tx, me: Me, input: CustomerPayment): Promi
   return { ...customer, balance: customer.balance - input.amount };
 }
 
-export function customerRoutes(app: FastifyInstance, sql: Db): void {
+export function customerRoutes(app: FastifyInstance, sql: Db, reach?: CustomerReach): void {
   const text = (max: number) => z.string().trim().max(max);
   const fields = { name: text(120).min(1), phone: text(40), address: text(200), note: text(500), creditLimit: money };
 
   app.get("/api/customers", { config: { permission: "customers.read" } }, async (req) => {
     const query = z.object({ q: text(80).default(""), owing: z.literal("1").optional() }).parse(req.query);
     const like = `%${query.q.replace(/[\\%_]/g, "\\$&")}%`;
-    return sql<Customer[]>`select * from (select ${columns(sql)} from customers where active and (name ilike ${like} or phone ilike ${like})) c
+    return sql<Customer[]>`select * from (select ${columns(sql)} from customers where active and (name ilike ${like} or phone ilike ${like}) ${reach ? sql`and (${reach(sql, req.me)})` : sql``}) c
       ${query.owing ? sql`where balance > 0 order by balance desc` : sql`order by name`} limit 100`;
   });
 
@@ -80,6 +95,7 @@ export function customerRoutes(app: FastifyInstance, sql: Db): void {
     const body = z.object({ ...fields, active: z.boolean() }).partial()
       .refine((b) => Object.keys(b).length > 0, "Nothing to change").parse(req.body);
     return sql.begin(async (tx) => {
+      await mustReach(tx, req.me, id, reach);
       const before = await lockCustomer(tx, id);
       const changed = Object.keys(body).filter((k) => before[k as keyof Customer] !== body[k as keyof typeof body]);
       if (changed.some((k) => k === "creditLimit" || k === "active") && !can(req.me, "customers.manage")) {
@@ -95,6 +111,7 @@ export function customerRoutes(app: FastifyInstance, sql: Db): void {
 
   app.get("/api/customers/:id", { config: { permission: "customers.read" } }, async (req) => {
     const { id } = idParam.parse(req.params);
+    await mustReach(sql, req.me, id, reach);
     const [customer] = await sql<Customer[]>`select ${columns(sql)} from customers where id = ${id}`;
     if (!customer) throw notFound("Customer");
     // shortcut: newest 200 entries, add paging when statements get longer than that
@@ -115,6 +132,7 @@ export function customerRoutes(app: FastifyInstance, sql: Db): void {
       id: z.uuid(), method: z.enum(["cash", "card", "wallet", "bank", "adjust"]),
       amount: z.int().min(-money.maxValue!).max(money.maxValue!).refine((n) => n !== 0, "Enter an amount"), note: text(200).default(""),
     }).refine((b) => b.method !== "adjust" || b.note !== "", "Give a reason").parse(req.body);
+    await mustReach(sql, req.me, customerId, reach);
     return reply.code(201).send(await sql.begin((tx) => takePayment(tx, req.me, { ...body, customerId })));
   });
 }

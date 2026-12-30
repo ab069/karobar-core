@@ -88,6 +88,9 @@ export function LangProvider({ phrases, labels, children }: {
     const t: Translate = (text, values = {}) => {
       // hasOwn, because text may be something a person typed, such as "constructor".
       const book = (lang === "ur" ? [phrases, urdu, labels] : [labels, english]).find((b) => b && Object.hasOwn(b, text));
+      // The server may put a name first, as in "Panadol: more than was sold". Only the sentence has a translation.
+      const cut = book ? -1 : text.lastIndexOf(": ");
+      if (cut > 0 && lang === "ur") return `${text.slice(0, cut)}: ${t(text.slice(cut + 2), values)}`;
       const phrase = book?.[text] ?? text;
       return phrase.replace(/\{(\w+)\}/g, (_, key: string) => String(values[key] ?? ""));
     };
@@ -180,6 +183,11 @@ export function readMoney(data: FormData, name: string): number {
   const n = parseDecimal(String(data.get(name)), 2);
   if (n === null) throw new Error("Enter an amount like 1250 or 1250.50");
   return n;
+}
+
+/** Only what the person changed on a form, so saving a screen that was open a while can't undo what a colleague changed meanwhile. */
+export function edited<T extends object>(was: object, now: T): Partial<T> {
+  return Object.fromEntries(Object.entries(now).filter(([key, value]) => ((was as Record<string, unknown>)[key] ?? "") !== (value ?? ""))) as Partial<T>;
 }
 
 export function Field({ label, hint, ...input }: { label: string; hint?: string } & ComponentProps<"input">) {

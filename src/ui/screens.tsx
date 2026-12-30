@@ -5,7 +5,7 @@ import {
   type Branch, type Me, type Report, type Sale, type SaleSummary, type Settings, type Shift,
 } from "../shared/index.ts";
 import {
-  api, ApiError, Dialog, Field, Form, Loaded, Money, newId, readMoney, useLang, useLoad, useMoney, useSettings, useToast, useWhen,
+  api, ApiError, Dialog, edited, Field, Form, Loaded, Money, newId, readMoney, useLang, useLoad, useMoney, useSettings, useToast, useWhen,
 } from "./kit.tsx";
 import { PaidBy, Select } from "./customers.tsx";
 import { usePrinter, useReceiptRows } from "./print.ts";
@@ -370,8 +370,10 @@ export function StaffScreen() {
           <Form submit={t("Save")} onSubmit={async (data) => {
             const secret = String(data.get("secret"));
             const fields = { name: data.get("name"), role: data.get("role"), ...(open.length > 1 ? { branchId: data.get("branchId") } : {}), ...(secret ? { secret } : {}) };
-            if (row) await api("PATCH", `/staff/${row.id}`, { ...fields, active: data.has("active") });
-            else await api("POST", "/staff", { ...fields, code: data.get("code") });
+            if (row) {
+              const changes = edited(row, { ...fields, active: data.has("active") });
+              if (Object.keys(changes).length > 0) await api("PATCH", `/staff/${row.id}`, changes);
+            } else await api("POST", "/staff", { ...fields, code: data.get("code") });
             setEditing(undefined);
             await staff.reload();
           }}>
@@ -440,8 +442,10 @@ function Branches() {
       {editing && (
         <Dialog title={t(row ? "Edit branch" : "Add branch")} onClose={() => setEditing(undefined)}>
           <Form submit={t("Save")} onSubmit={async (data) => {
-            if (row) await api("PATCH", `/branches/${row.id}`, { name: data.get("name"), active: data.has("active") });
-            else await api("POST", "/branches", { name: data.get("name") });
+            if (row) {
+              const changes = edited(row, { name: data.get("name"), active: data.has("active") });
+              if (Object.keys(changes).length > 0) await api("PATCH", `/branches/${row.id}`, changes);
+            } else await api("POST", "/branches", { name: data.get("name") });
             setEditing(undefined);
             await branches.reload();
           }}>

@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { can, formatDecimal, type Customer, type CustomerEntry, type Me } from "../shared/index.ts";
-import { api, ApiError, Dialog, Field, Form, Loaded, Money, newId, readMoney, useLang, useLoad, useMoney, useToast, useWhen, type Translate } from "./kit.tsx";
+import { api, ApiError, Dialog, edited, Field, Form, Loaded, Money, newId, readMoney, useLang, useLoad, useMoney, useToast, useWhen, type Translate } from "./kit.tsx";
 
 /** Waits until typing pauses, so each keystroke isn't a request. */
 export function useSettled<T>(value: T, ms = 250): T {
@@ -53,6 +53,7 @@ export function CustomerForm({ customer, name = "", me, onClose, onSaved }: {
 }) {
   const { t } = useLang();
   const id = useRef(newId());
+  const [was] = useState(customer);
   const manages = me && can(me, "customers.manage");
   return (
     <Dialog title={t(customer ? "Edit customer" : "Add customer")} onClose={onClose}>
@@ -61,7 +62,8 @@ export function CustomerForm({ customer, name = "", me, onClose, onSaved }: {
           name: data.get("name"), phone: data.get("phone"), address: data.get("address"), note: data.get("note"),
           ...(manages ? { creditLimit: readMoney(data, "creditLimit") } : {}), ...(customer && manages ? { active: data.has("active") } : {}),
         };
-        onSaved(customer ? await api<Customer>("PATCH", `/customers/${customer.id}`, fields)
+        const changes = was && edited(was, fields);
+        onSaved(changes ? (Object.keys(changes).length > 0 ? await api<Customer>("PATCH", `/customers/${was.id}`, changes) : was)
           : await api<Customer>("POST", "/customers", { id: id.current, ...fields }));
       }}>
         <Field label={t("Name")} name="name" defaultValue={customer?.name ?? name} required maxLength={120} autoFocus />

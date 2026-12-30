@@ -1,12 +1,17 @@
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { formatDecimal, parseCsv, parseDecimal, type Branch, type Item, type Me } from "../shared/index.ts";
 import { Select } from "./customers.tsx";
-import { api, ApiError, Dialog, Field, Form, Loaded, Money, newId, readMoney, useLang, useLoad, useToast } from "./kit.tsx";
+import { api, ApiError, Dialog, edited, Field, Form, Loaded, Money, newId, readMoney, useLang, useLoad, useToast } from "./kit.tsx";
 
 type Open = { kind: "edit" | "count"; item: Item } | { kind: "receive" | "transfer"; item: Item; id: string } | { kind: "new" | "import" };
 
-/** What a product adds to the items screen. Each `save` replaces the usual one, so both parts land in one transaction. */
+/**
+ * What a product adds to the items screen. Each `save` replaces the usual one, so both parts land in one transaction.
+ * For an item that exists, `body` holds only what was changed. Do the same with your own fields, using `edited`.
+ */
 export interface ItemExtras {
+  /** After a spreadsheet was imported, for what your product keeps about each item. */
+  imported?: () => void;
   fields: (item?: Item) => ReactNode;
   save: (data: FormData, body: Record<string, unknown>, item?: Item) => Promise<unknown>;
   /** More to ask for when goods arrive, such as a batch number. */
@@ -63,7 +68,7 @@ export function ItemsScreen({ me, extras, title }: { me: Me; extras?: ItemExtras
       )}</Loaded>
 
       {(open?.kind === "new" || open?.kind === "edit") && <ItemForm item={open.kind === "edit" ? open.item : undefined} extras={extras} onClose={close} />}
-      {open?.kind === "import" && <ImportDialog onClose={close} />}
+      {open?.kind === "import" && <ImportDialog onClose={() => { close(); extras?.imported?.(); }} />}
       {open?.kind === "transfer" && (
         <Dialog title={t("Send {name} to another branch", { name: open.item.name })} onClose={close}>
           <Form submit={t("Send")} onSubmit={async (data) => {
@@ -130,7 +135,7 @@ function ItemForm({ item, extras, onClose }: { item: Item | undefined; extras: I
           price: readMoney(data, "price"), cost: String(data.get("cost")).trim() ? readMoney(data, "cost") : 0,
           taxRate: readNumber(data, "taxRate"), reorderLevel: readNumber(data, "reorderLevel"),
         };
-        const body = item ? { ...fields, active: data.has("active") } : { id: id.current, ...fields, stock: readNumber(data, "stock") };
+        const body = item ? edited(item, { ...fields, active: data.has("active") }) : { id: id.current, ...fields, stock: readNumber(data, "stock") };
         if (extras) await extras.save(data, body, item);
         else if (item) await api("PATCH", `/items/${item.id}`, body);
         else await api("POST", "/items", body);

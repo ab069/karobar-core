@@ -91,12 +91,17 @@ function Till({ me, extra: Extra }: { me: Me; extra?: SaleExtra | undefined }) {
     return () => window.removeEventListener("keydown", press);
   }, [paying, done, ready]);
 
+  // An emptied bill keeps nothing for the next customer, however it was emptied.
+  useEffect(() => {
+    if (lines.length > 0) return;
+    setDiscountText("");
+    setExtra(null);
+  }, [lines.length]);
+
   const startOver = () => {
     saleId.current = newId();
     unsure.current = false;
     setLines([]);
-    setDiscountText("");
-    setExtra(null);
     searchBox.current?.focus();
   };
   const finish = (sale: Sale, earlier: boolean) => {

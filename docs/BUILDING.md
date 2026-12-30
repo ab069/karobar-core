@@ -18,6 +18,12 @@
 
 **Billing.** Always through `charge()`. Give it lines the server worked out, never a price from the browser. A line is an item (`itemId`), or a `name` and `price` for things that are not items. Use the core's `<Checkout>` on the screen. To bill to an account, pay with `account` and a `customerId`. Take money towards an account with `takePayment()`. Only cash needs an open drawer. Say what a bill pays for in `settles`, such as `{ order: id, lines: ids }`: it is part of the retry check, and without it one payment could be sent again to settle a second order. A line with its own `price` can still be billed after its item stops being sold.
 
+**Edit forms.** Send only what the person changed: `api("PATCH", path, edited(row, fields))`. A form that sends every field undoes whatever a colleague changed since the screen was opened. When two changes to one record can't both stand, such as the dates of a booking, also send the values the form started from and answer 409 if they are no longer true.
+
+**Customers.** Every branch shares them unless `Product.customers` gives a condition on `customers.id`. Set it when other branches must not see who someone is, because the core's own customer pages and routes would show them.
+
+**Rules in the database.** A trigger can refuse something in plain words with `raise exception '...' using errcode = 'KB409'`. The person sees that sentence, so give it Urdu too. Any other error from the database is hidden from them.
+
 **Retries.** The browser makes the id of anything it creates (`newId()`, never `crypto.randomUUID()`, which is missing over plain http). The server inserts with `on conflict (id) do nothing`. When the id is already there, return the saved row if it matches and `throw alreadySaved()` if it doesn't. Only `POST`s that create need this.
 
 **Two people at once.** Read a row `for update` before deciding anything from it, in the same transaction as the change. Back each rule with the database where it can hold it: a unique index, an exclusion constraint, a `check`. Lock rows in id order.

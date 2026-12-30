@@ -1,6 +1,6 @@
 {
   "name": "karobar-core",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Shared core for the Karobar family of business apps: sign-in, roles, items, stock, sales, payments, cash shifts, reports and UI kit.",
   "license": "AGPL-3.0-only",
   "type": "module",
