@@ -13,7 +13,19 @@ The shared part of the Karobar business apps: everything a till needs whatever i
 - **Reports and an activity log**
 - **Screens for all of it**, in English and Urdu
 
-It is a library. To run a business, use an app built on it, such as [karobar-retail](https://github.com/ab069/karobar-retail).
+It is a library. To run a business, use an app built on it:
+
+| App | For |
+|---|---|
+| [karobar-retail](https://github.com/ab069/karobar-retail) | A shop: fast till, stock, customers on account |
+| [karobar-restaurant](https://github.com/ab069/karobar-restaurant) | Tables, kitchen tickets, takeaway and delivery |
+| [karobar-pharmacy](https://github.com/ab069/karobar-pharmacy) | Batches, expiry, recalls and the controlled-medicines register |
+| [karobar-hotel](https://github.com/ab069/karobar-hotel) | Bookings, rooms, stays and the final bill |
+| [karobar-clinic](https://github.com/ab069/karobar-clinic) | Queue, visits, lab, beds and bills for a clinic or small hospital |
+| [karobar-school](https://github.com/ab069/karobar-school) | Admissions, attendance, fees and results |
+| [karobar-gym](https://github.com/ab069/karobar-gym) | Memberships, check-in and classes |
+| [karobar-invoice](https://github.com/ab069/karobar-invoice) | Quotes, invoices, repeats and statements |
+| [karobar-hr](https://github.com/ab069/karobar-hr) | Attendance, leave, advances and payroll |
 
 > **Early version (0.2).** The Urdu needs a native reader's review, and direct printing has been tested against a simulated printer only. Every branch uses the same server, so a branch elsewhere needs a connection to it.
 
