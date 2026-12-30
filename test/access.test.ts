@@ -1,7 +1,8 @@
 import Fastify from "fastify";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { protectRoutes } from "../src/server/auth.ts";
-import { openShop, PIN, type Shop } from "./shop.ts";
+import { mergeRoles } from "../src/shared/index.ts";
+import { openShop, PIN, type Shop } from "../src/testing/index.ts";
 
 let shop: Shop;
 beforeAll(async () => { shop = await openShop(); });
@@ -19,17 +20,21 @@ const routes = [
   ["POST", `/api/sales/${none}/refund`, "manager"],
   ["GET", "/api/shift", "cashier"], ["POST", "/api/shift/open", "cashier"], ["POST", "/api/shift/cash", "cashier"],
   ["POST", "/api/shift/close", "cashier"],
+  ["GET", "/api/roles", "owner"], ["GET", "/api/branches", "cashier"], ["POST", "/api/branches", "owner"], ["PATCH", `/api/branches/${none}`, "owner"],
+  ["POST", "/api/items/import", "manager"], ["POST", "/api/print", "cashier"],
+  ["GET", "/api/customers", "cashier"], ["POST", "/api/customers", "cashier"], ["GET", `/api/customers/${none}`, "cashier"],
+  ["PATCH", `/api/customers/${none}`, "cashier"], ["POST", `/api/customers/${none}/payments`, "cashier"],
   ["GET", `/api/reports?${day}`, "manager"], ["GET", `/api/audit?${day}`, "manager"],
   ["GET", "/api/shifts/open", "manager"], ["POST", `/api/shifts/${none}/close`, "manager"],
 ] as const;
 
 describe("who may call what", () => {
   it("covers every route the server has", () => {
-    const listed = shop.app.printRoutes({ commonPrefix: false, method: undefined as never });
-    const paths = new Set(routes.map(([, url]) => url.split("?")[0]!.replace(none, ":id")));
-    for (const line of listed.match(/\/api\/[^\s(]*/g) ?? []) {
-      if (!["/api/login", "/api/logout", "/api/health"].includes(line)) expect(paths, line).toContain(line);
-    }
+    const same = (method: string, url: string) => `${method} ${url.split("?")[0]!.replace(none, ":id").replace(/:\w+/g, ":id")}`;
+    const listed = new Set<string>(routes.map(([method, url]) => same(method, url)));
+    const open = ["POST /api/login", "POST /api/logout", "GET /api/health"];
+    expect(shop.app.guarded.length).toBeGreaterThan(30);
+    expect(shop.app.guarded.map((r) => same(r.method, r.url)).filter((r) => !listed.has(r) && !open.includes(r))).toEqual([]);
   });
 
   it.each(routes)("%s %s needs at least %s", async (method, url, least) => {
@@ -45,8 +50,10 @@ describe("who may call what", () => {
 
   it("will not start with a route that forgot its permission", () => {
     const app = Fastify();
-    protectRoutes(app, shop.sql);
+    protectRoutes(app, shop.sql, mergeRoles({ waiter: ["orders.write"] }));
     expect(() => app.get("/api/oops", async () => "open")).toThrow("does not declare a permission");
+    expect(() => app.get("/api/typo", { config: { permission: "order.write" } }, async () => "open")).toThrow("which no role has");
+    app.get("/api/orders", { config: { permission: "orders.write" } }, async () => "fine");
   });
 });
 

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { openShop, sale, type Call, type Shop } from "./shop.ts";
+import { openShop, sale, type Call, type Shop } from "../src/testing/index.ts";
 
 let shop: Shop;
 let cashier: Call;
@@ -14,7 +14,7 @@ beforeAll(async () => {
 });
 afterAll(() => shop.close());
 
-const stockOf = async (id: string) => (await shop.sql<{ stock: number }[]>`select stock from items where id = ${id}`)[0]!.stock;
+const stockOf = async (id: string) => (await shop.sql<{ n: number }[]>`select sum(qty)::bigint as n from stock where item_id = ${id}`)[0]!.n;
 const today = async () => {
   const [row] = await shop.sql<{ day: string }[]>`select to_char(now() at time zone 'Asia/Karachi', 'YYYY-MM-DD') as day`;
   return `from=${row!.day}&to=${row!.day}`;
@@ -46,6 +46,23 @@ describe("selling", () => {
       i % 2 ? cashier("POST", "/api/sales", both(a, b)) : cashier2("POST", "/api/sales", both(b, a))));
     expect(results.every((r) => r.status === 201)).toBe(true);
     expect([await stockOf(a.id), await stockOf(b.id)]).toEqual([70_000, 70_000]);
+  });
+
+  it("won't take a retry that settles something else", async () => {
+    const tea = await shop.item();
+    const body = sale(tea, 1_000, 10_000, { extra: { order: "A" } });
+    expect((await cashier("POST", "/api/sales", body)).status).toBe(201);
+    expect((await cashier("POST", "/api/sales", { ...body, extra: { order: "B" } })).body.code).toBe("id_reused");
+  });
+
+  it("answers what can't be stored with a plain message, and keeps reports working", async () => {
+    const ring = await shop.item({ name: "Gold", cost: 100_000_000_000, price: 0, stock: 0 });
+    expect((await manager("POST", "/api/items", { name: "Bad\u0000name", barcode: null, unit: "pc", price: 1, cost: 0, taxRate: 0, reorderLevel: 0 })).status).toBe(400);
+    expect((await manager("GET", "/api/customers?q=%00")).status).toBe(400);
+    expect((await manager("GET", "/api/sales?from=0000-01-01&to=2026-01-01")).status).toBe(400);
+    expect((await manager("POST", "/api/sales", { ...sale(ring, 100_000_000, 0), payments: [] })).body.code).toBe("bad_amount");
+    expect((await manager("POST", "/api/sales", { ...sale(ring, 1_000, 0), payments: [] })).status).toBe(201);
+    expect((await manager("GET", `/api/reports?${await today()}`)).status).toBe(200);
   });
 
   it("charges the shop's price, whatever the browser says", async () => {
@@ -115,6 +132,18 @@ describe("refunds", () => {
       ]);
       expect(both.map((r) => r.status)).toEqual([201, 201, 201, 201]);
     }
+  });
+
+  it("answers a retry even after the drawer was closed", async () => {
+    const own = await openShop();
+    const till = await own.as("manager");
+    await till("POST", "/api/shift/open", { openingFloat: 0 });
+    const { body: sold } = await till("POST", "/api/sales", sale(await own.item(), 1_000, 10_000));
+    const refund = { id: randomUUID(), method: "cash", reason: "x", lines: [{ lineId: sold.lines[0].id, qty: 1_000 }] };
+    await till("POST", `/api/sales/${sold.id}/refund`, refund);
+    await till("POST", "/api/shift/close", { counted: 0 });
+    expect((await till("POST", `/api/sales/${sold.id}/refund`, refund)).status).toBe(201);
+    await own.close();
   });
 
   it("cannot be raced into paying out twice", async () => {

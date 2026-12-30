@@ -7,9 +7,11 @@ import {
 export interface Page { id: string; label: string; needs: Permission; screen: ComponentType<{ me: Me }> }
 
 /** The frame around every product: sign-in, language, navigation, and the pages this person may open. */
-export function App({ product, pages, phrases }: { product: string; pages: Page[]; phrases?: Record<string, string> }) {
+export function App({ product, pages, phrases, labels }: {
+  product: string; pages: Page[]; phrases?: Record<string, string>; labels?: Record<string, string>;
+}) {
   return (
-    <LangProvider {...(phrases ? { phrases } : {})}>
+    <LangProvider {...(phrases ? { phrases } : {})} {...(labels ? { labels } : {})}>
       <ToastProvider><Gate product={product} pages={pages} /></ToastProvider>
     </LangProvider>
   );
@@ -48,7 +50,7 @@ function Gate({ product, pages }: { product: string; pages: Page[] }) {
   if (state === "signed-out") return <SignIn product={product} onDone={load} />;
   return (
     <SettingsContext value={{ settings: state.settings, reload: load }}>
-      <Frame me={state.me} pages={pages.filter((p) => can(state.me.role, p.needs))} onSignOut={() => setState("signed-out")} />
+      <Frame me={state.me} pages={pages.filter((p) => can(state.me, p.needs))} onSignOut={() => setState("signed-out")} />
     </SettingsContext>
   );
 }

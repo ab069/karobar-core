@@ -5,16 +5,26 @@ import rateLimit from "@fastify/rate-limit";
 import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyError, type FastifyInstance } from "fastify";
 import { z } from "zod";
+import { mergeRoles, type Roles } from "../shared/index.ts";
 import { authRoutes, protectRoutes } from "./auth.ts";
 import { catalogRoutes } from "./catalog.ts";
+import { customerRoutes } from "./customers.ts";
 import { connect, migrate, type Db } from "./db.ts";
-import { AppError } from "./errors.ts";
+import { AppError, explain } from "./errors.ts";
+import { printRoutes } from "./printing.ts";
 import { reportRoutes } from "./reports.ts";
-import { salesRoutes, shiftRoutes } from "./sales.ts";
+import { salesRoutes, type OnSale } from "./sales.ts";
+import { shiftRoutes } from "./shifts.ts";
 
 export { createOwner } from "./auth.ts";
+export { createItem, itemColumns, updateItem } from "./catalog.ts";
+export { dayRange, getSettings, idParam, inDays, MAX_MONEY, money, visibleBranch } from "./common.ts";
+export { lockCustomer, takePayment, type CustomerPayment } from "./customers.ts";
 export { audit, connect, migrate, type Db, type Tx } from "./db.ts";
-export { AppError, notFound } from "./errors.ts";
+export { alreadySaved, AppError, explain, notFound } from "./errors.ts";
+export { createOwnerFromTerminal, serve, type Product } from "./run.ts";
+export { billInput, charge, getSale, paymentInput, type Charge, type ChargeLine, type OnSale } from "./sales.ts";
+export { openShift } from "./shifts.ts";
 
 export interface ServerOptions {
   databaseUrl: string;
@@ -28,6 +38,10 @@ export interface ServerOptions {
   migrations?: { name: string; dir: string };
   /** The product's own routes. Each /api route must declare config.permission. */
   routes?: (app: FastifyInstance, sql: Db) => void;
+  /** The product's own roles, and what they add to the core's owner, manager and cashier. */
+  roles?: Roles;
+  /** Runs in the transaction of every sale or refund made at the till. */
+  onSale?: OnSale;
   logger?: boolean;
 }
 
@@ -60,10 +74,12 @@ export async function createServer(options: ServerOptions): Promise<{ app: Fasti
     const send = (status: number, code: string, message: string) => reply.code(status).send({ code, message });
     if (error instanceof AppError) return send(error.status, error.code, error.message);
     if (error instanceof z.ZodError) {
-      const issue = error.issues[0]!;
-      return send(400, "invalid", [issue.path.join("."), issue.message].filter(Boolean).join(": "));
+      return send(400, "invalid", explain(error));
     }
-    if ("code" in error && error.code === "23505") return send(409, "duplicate", "That code or barcode is already in use");
+    if ("code" in error && error.code === "23505") return send(409, "duplicate", "That name, code or barcode is already in use");
+    if ("code" in error && error.code === "23503") return send(409, "missing", "Something this refers to does not exist");
+    // The database could not hold a value: a sum beyond its range, or a character text can't contain.
+    if ("code" in error && /^22...$/.test(error.code ?? "")) return send(400, "invalid", "A number is too large, or a text has a character that can't be saved");
     if ("statusCode" in error && error.statusCode && error.statusCode < 500) {
       return send(error.statusCode, error.statusCode === 429 ? "slow_down" : "invalid", error.message);
     }
@@ -71,16 +87,19 @@ export async function createServer(options: ServerOptions): Promise<{ app: Fasti
     return send(500, "server_error", "Something went wrong on the server. Nothing was saved.");
   });
 
-  protectRoutes(app, sql);
+  const roles = mergeRoles(options.roles);
+  protectRoutes(app, sql, roles);
   app.get("/api/health", { config: { permission: "public" } }, async () => {
     await sql`select 1`;
     return { ok: true };
   });
-  authRoutes(app, sql, options.secureCookies);
+  authRoutes(app, sql, options.secureCookies, roles);
   catalogRoutes(app, sql);
-  salesRoutes(app, sql);
+  customerRoutes(app, sql);
+  salesRoutes(app, sql, options.onSale);
   shiftRoutes(app, sql);
   reportRoutes(app, sql);
+  printRoutes(app, sql);
   options.routes?.(app, sql);
 
   const { webRoot } = options;

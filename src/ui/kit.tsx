@@ -2,7 +2,8 @@ import {
   Component, createContext, use, useCallback, useEffect, useId, useMemo, useRef, useState,
   type ComponentProps, type FormEvent, type ReactNode,
 } from "react";
-import { formatDecimal, type Settings } from "../shared/index.ts";
+import { createPortal } from "react-dom";
+import { formatDecimal, parseDecimal, type Settings } from "../shared/index.ts";
 import { english, urdu } from "./phrases.ts";
 
 // ---- Talking to the server
@@ -26,7 +27,7 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T>(method: "GET" | "POST" | "PUT" | "PATCH", path: string, body?: unknown): Promise<T> {
+export async function api<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`/api${path}`, {
@@ -41,34 +42,42 @@ export async function api<T>(method: "GET" | "POST" | "PUT" | "PATCH", path: str
   const data = await res.json().catch(() => null);
   if (res.ok) return data as T;
   if (res.status === 401 && data?.code === "signed_out") window.dispatchEvent(new Event("karobar:signed-out"));
-  throw new ApiError(res.status, data?.code ?? "server_error", data?.message ?? "Something went wrong on the server. Nothing was saved.");
+  throw new ApiError(res.status, data?.code ?? "server_error", data?.message ?? "The server gave no clear answer. Check whether this was saved before you try again.");
 }
 
-/** Loads a path and keeps the last good answer on screen while reloading. */
-export function useLoad<T>(path: string) {
-  const [data, setData] = useState<T>();
+/** Loads a path and keeps the last good answer on screen while reloading. `fresh` is false while that answer is for an earlier path. `every` asks again after that many milliseconds. */
+export function useLoad<T>(path: string, every?: number) {
+  const [got, setGot] = useState<{ path: string; data: T }>();
   const [error, setError] = useState<Error>();
   const latest = useRef(0);
   const reload = useCallback(async () => {
     const turn = ++latest.current;
     try {
       const next = await api<T>("GET", path);
-      if (turn === latest.current) { setData(next); setError(undefined); }
+      if (turn === latest.current) { setGot({ path, data: next }); setError(undefined); }
     } catch (e) {
       if (turn === latest.current) setError(e as Error);
     }
   }, [path]);
-  useEffect(() => { void reload(); }, [reload]);
-  return { data, error, reload };
+  useEffect(() => {
+    void reload();
+    if (!every) return;
+    const timer = setInterval(() => { if (!document.hidden) void reload(); }, every);
+    return () => clearInterval(timer);
+  }, [reload, every]);
+  return { data: got?.data, fresh: got?.path === path, error, reload };
 }
 
 // ---- Language
 
 export type Lang = "en" | "ur";
 export type Translate = (text: string, values?: Record<string, string | number>) => string;
-const LangContext = createContext<{ lang: Lang; t: Translate; setLang: (lang: Lang) => void } | null>(null);
+const LangContext = createContext<{ lang: Lang; t: Translate; setLang: (lang: Lang) => void; labels: Record<string, string> } | null>(null);
 
-export function LangProvider({ phrases, children }: { phrases?: Record<string, string>; children: ReactNode }) {
+export function LangProvider({ phrases, labels, children }: {
+  /** Urdu for the product's own phrases, and readable English for its codes, such as "order.void". */
+  phrases?: Record<string, string>; labels?: Record<string, string>; children: ReactNode;
+}) {
   const [lang, setLang] = useState<Lang>(() => (localStorage.getItem("karobar:lang") === "ur" ? "ur" : "en"));
   useEffect(() => {
     localStorage.setItem("karobar:lang", lang);
@@ -78,12 +87,12 @@ export function LangProvider({ phrases, children }: { phrases?: Record<string, s
   const value = useMemo(() => {
     const t: Translate = (text, values = {}) => {
       // hasOwn, because text may be something a person typed, such as "constructor".
-      const book = (lang === "ur" ? [phrases, urdu] : [english]).find((b) => b && Object.hasOwn(b, text));
+      const book = (lang === "ur" ? [phrases, urdu, labels] : [labels, english]).find((b) => b && Object.hasOwn(b, text));
       const phrase = book?.[text] ?? text;
       return phrase.replace(/\{(\w+)\}/g, (_, key: string) => String(values[key] ?? ""));
     };
-    return { lang, t, setLang };
-  }, [lang, phrases]);
+    return { lang, t, setLang, labels: labels ?? {} };
+  }, [lang, phrases, labels]);
   return <LangContext value={value}>{children}</LangContext>;
 }
 export function useLang() {
@@ -166,12 +175,31 @@ export class Catch extends Component<{ children: ReactNode; message: ReactNode }
 
 // ---- Forms and dialogs
 
+/** Reads a typed amount of money, or explains what is wrong with it. */
+export function readMoney(data: FormData, name: string): number {
+  const n = parseDecimal(String(data.get(name)), 2);
+  if (n === null) throw new Error("Enter an amount like 1250 or 1250.50");
+  return n;
+}
+
 export function Field({ label, hint, ...input }: { label: string; hint?: string } & ComponentProps<"input">) {
   const id = useId();
   return (
     <div className="field">
       <label htmlFor={id}>{label}</label>
       <input id={id} autoComplete="off" aria-describedby={hint ? `${id}-hint` : undefined} {...input} />
+      {hint && <p className="hint" id={`${id}-hint`}>{hint}</p>}
+    </div>
+  );
+}
+
+/** Like Field, for longer text. */
+export function TextArea({ label, hint, ...area }: { label: string; hint?: string } & ComponentProps<"textarea">) {
+  const id = useId();
+  return (
+    <div className="field">
+      <label htmlFor={id}>{label}</label>
+      <textarea id={id} rows={3} aria-describedby={hint ? `${id}-hint` : undefined} {...area} />
       {hint && <p className="hint" id={`${id}-hint`}>{hint}</p>}
     </div>
   );
@@ -186,6 +214,8 @@ export function Form({ onSubmit, submit, children, className = "" }: {
   const sending = useRef(false);
   const send = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    // A dialog opened from inside a form has a form of its own, and React would pass its submit up to the outer one.
+    event.stopPropagation();
     if (sending.current) return;
     sending.current = true;
     setBusy(true);
@@ -208,18 +238,19 @@ export function Form({ onSubmit, submit, children, className = "" }: {
   );
 }
 
+/** React passes a close event up to the dialog this one was opened from, so each listens only to its own. */
 export function Dialog({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
   const { t } = useLang();
   const id = useId();
   useEffect(() => { if (!ref.current!.open) ref.current!.showModal(); }, []);
-  return (
-    <dialog ref={ref} aria-labelledby={id} onClose={onClose}>
+  return createPortal(
+    <dialog ref={ref} aria-labelledby={id} onClose={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <header>
         <h2 id={id}>{title}</h2>
         <button type="button" className="plain" onClick={() => ref.current!.close()}>{t("Close")}</button>
       </header>
       {children}
-    </dialog>
+    </dialog>, document.body,
   );
 }

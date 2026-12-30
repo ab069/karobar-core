@@ -2,41 +2,44 @@
 
 The shared part of the Karobar business apps: everything a till needs whatever it sells.
 
-- **Sign-in and roles**: owner, manager and cashier, with a PIN each
-- **Items and stock**: barcodes, cost and price, goods sold by weight, stock counts
+- **Sign-in and roles**: owner, manager and cashier, with a PIN each. Apps add their own, such as waiter or doctor.
+- **Items and stock**: barcodes, cost and price, goods sold by weight, services, stock counts, import from a spreadsheet
 - **Sales**: tax, discounts, split payments, change, receipts
 - **Refunds**: whole or part, never more than was paid
+- **Customers and khata**: sell on account up to a limit, take payments and advances, see a full statement
+- **Branches**: separate stock, staff and drawers, with transfers between them
 - **Cash drawer**: opening float, cash in and out, closing count
+- **Receipt printing**: straight to a network thermal printer, Urdu included, or through the browser
 - **Reports and an activity log**
 - **Screens for all of it**, in English and Urdu
 
-It is a library. To run a shop, use an app built on it, such as [karobar-retail](https://github.com/ab069/karobar-retail).
+It is a library. To run a business, use an app built on it, such as [karobar-retail](https://github.com/ab069/karobar-retail).
 
-> **Early version (0.1).** One shop per installation. Not here yet: several branches, credit customers (khata), cloud backup, and direct printing to thermal printers (receipts print through the browser). The Urdu needs a native reader's review.
+> **Early version (0.2).** The Urdu needs a native reader's review, and direct printing has been tested against a simulated printer only. Every branch uses the same server, so a branch elsewhere needs a connection to it.
 
 ## Rules the code keeps
 
 - Money is a whole number of paisa, and quantities are whole thousandths. No floating point.
 - The browser and the server compute a bill with the same function. The server's answer wins.
 - Every sale carries an id made by the till, so pressing the button twice, or retrying after a network drop, charges once.
+- What a customer owes is added up from their sales and payments. It is never stored, so it can't drift.
 - Sales, payments and stock movements are never edited. Mistakes are corrected with a refund or a stock count.
 - A route that doesn't declare who may call it stops the server from starting.
 
 ## Use it
 
 ```ts
-import { createServer } from "karobar-core/server";
+import { charge, serve } from "karobar-core/server";
 
-const { app } = await createServer({
-  databaseUrl: process.env.DATABASE_URL!,
-  secureCookies: true,
-  webRoot: "dist/web",
-  migrations: { name: "pharmacy", dir: "migrations" }, // your own tables
+await serve({ // reads DATABASE_URL, PORT and HOST
+  webRoot: "dist",
+  migrations: { name: "hotel", dir: "migrations" }, // your own tables
+  roles: { cashier: ["rooms.read"], housekeeper: ["rooms.read"] },
   routes: (app, sql) => {
-    app.get("/api/batches", { config: { permission: "items.read" } }, () => sql`select * from batches`);
+    app.get("/api/rooms", { config: { permission: "rooms.read" } }, () => sql`select * from rooms`);
+    // To bill for something, work out the lines on the server and pass them to charge().
   },
 });
-await app.listen({ port: 3000 });
 ```
 
 ```tsx
@@ -45,6 +48,8 @@ import "karobar-core/ui/styles.css";
 
 <App product="My shop" pages={[{ id: "sales", label: "Sales", needs: "sales.read", screen: SalesScreen }]} />
 ```
+
+`karobar-core/testing` opens a fresh shop on a real database for your tests, and checks who may call each of your routes.
 
 ## Work on it
 

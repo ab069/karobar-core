@@ -2,24 +2,22 @@ import { createHash } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import {
-  can, discountNeedsManager, MAX_QTY, paymentMethods, priceCart, refundShare,
-  type Item, type Payment, type Sale, type SaleLine, type SaleSummary, type Shift,
+  can, discountNeedsManager, MAX_QTY, paymentMethods, priceCart, QTY, refundShare,
+  type Me, type Payment, type PaymentMethod, type Sale, type SaleLine, type SaleSummary,
 } from "../shared/index.ts";
-import { idParam, getSettings, money } from "./catalog.ts";
+import { dayRange, getSettings, idParam, inDays, MAX_MONEY, money, visibleBranch } from "./common.ts";
+import { lockCustomer } from "./customers.ts";
 import { audit, type Db, type Tx } from "./db.ts";
-import { alreadySaved, AppError, notFound } from "./errors.ts";
+import { AppError, notFound } from "./errors.ts";
+import { openShift } from "./shifts.ts";
 
-export const dayRange = z.object({ from: z.iso.date(), to: z.iso.date() });
-
-/** Limits a query to whole days in the shop's own time zone. */
-export const inDays = (sql: Db | Tx, range: z.infer<typeof dayRange>, timezone: string) => sql`
-  at >= ${range.from}::date::timestamp at time zone ${timezone}
-  and at < (${range.to}::date + 1)::timestamp at time zone ${timezone}`;
+const summary = (sql: Db | Tx) => sql`s.id, s.number, s.at, f.name as staff_name, s.refund_of, s.reason, s.note,
+  s.subtotal, s.discount, s.tax, s.total, s.customer_id, c.name as customer_name, b.name as branch_name`;
+const joined = (sql: Db | Tx) => sql`sales s join staff f on f.id = s.staff_id join branches b on b.id = s.branch_id
+  left join customers c on c.id = s.customer_id`;
 
 export async function getSale(sql: Db | Tx, id: string): Promise<Sale | undefined> {
-  const [sale] = await sql<SaleSummary[]>`
-    select s.id, s.number, s.at, f.name as staff_name, s.refund_of, s.reason, s.subtotal, s.discount, s.tax, s.total
-    from sales s join staff f on f.id = s.staff_id where s.id = ${id}`;
+  const [sale] = await sql<SaleSummary[]>`select ${summary(sql)} from ${joined(sql)} where s.id = ${id}`;
   if (!sale) return undefined;
   const lines = await sql<SaleLine[]>`
     select l.id, l.item_id, l.name, l.unit, l.qty, l.unit_price, l.tax_rate, l.subtotal, l.discount, l.tax, l.total,
@@ -30,14 +28,6 @@ export async function getSale(sql: Db | Tx, id: string): Promise<Sale | undefine
   return { ...sale, lines: [...lines], payments: [...payments] };
 }
 
-/** Finds the caller's open shift and keeps it from closing until the transaction ends. */
-async function openShift(tx: Tx, staffId: string): Promise<string> {
-  const [shift] = await tx<{ id: string }[]>`
-    select id from shifts where staff_id = ${staffId} and closed_at is null for share`;
-  if (!shift) throw new AppError(409, "no_shift", "Open your cash drawer first");
-  return shift.id;
-}
-
 /** The sale already recorded under this id, if this is a retry of the same request. */
 async function replay(sql: Db | Tx, id: string, requestHash: Buffer): Promise<Sale | undefined> {
   const [row] = await sql<{ requestHash: Buffer }[]>`select request_hash from sales where id = ${id}`;
@@ -45,81 +35,155 @@ async function replay(sql: Db | Tx, id: string, requestHash: Buffer): Promise<Sa
   if (!requestHash.equals(row.requestHash)) throw new AppError(409, "id_reused", "This sale id was used for a different sale");
   return getSale(sql, id);
 }
+const hashOf = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest();
 
-export function salesRoutes(app: FastifyInstance, sql: Db): void {
+export const paymentInput = z.array(z.object({
+  method: z.enum(paymentMethods), tendered: money.min(1), reference: z.string().trim().max(80).default(""),
+})).max(paymentMethods.length)
+  .refine((all) => new Set(all.map((p) => p.method)).size === all.length, "Use each payment method once");
+
+/** The parts of a bill the browser sends. A product adds what is being billed. */
+export const billInput = {
+  id: z.uuid(), discount: money.default(0), expectedTotal: money, payments: paymentInput, customerId: z.uuid().nullable().default(null),
+};
+
+export interface ChargeLine {
+  /** Takes its name, unit, price, cost and tax from the item, unless given here. */
+  itemId?: string;
+  qty: number;
+  name?: string;
+  unit?: string;
+  price?: number;
+  taxRate?: number;
+}
+export interface Charge {
+  /** Made by the browser, so a retry can never charge twice. */
+  id: string;
+  /** Work these out on the server. Never pass on a price the browser sent. */
+  lines: ChargeLine[];
+  /**
+   * What this bill settles, such as an order's id and the lines being paid. A retry has to match it,
+   * so one payment can't be sent again to settle something else. Null for a plain sale of goods.
+   */
+  settles: unknown;
+  discount: number;
+  expectedTotal: number;
+  payments: { method: PaymentMethod; tendered: number; reference: string }[];
+  customerId?: string | null;
+  /** What the bill was for, such as "Table 4". Printed on the receipt. */
+  note?: string;
+}
+
+/**
+ * Records a sale: prices it, checks the payments, moves stock and writes the
+ * receipt. Everything any product bills goes through here. `isNew` is false
+ * when this is a retry and the sale was already recorded.
+ */
+export async function charge(tx: Tx, me: Me, input: Charge): Promise<{ sale: Sale; isNew: boolean }> {
+  const { pricesIncludeTax } = await getSettings(tx);
+  const requestHash = hashOf([me.id, input.id, input.lines.map((l) => [l.itemId ?? l.name, l.qty]), input.discount,
+    input.expectedTotal, input.payments, input.customerId ?? null, input.settles]);
+  const earlier = await replay(tx, input.id, requestHash);
+  if (earlier) return { sale: earlier, isNew: false };
+  if (input.lines.length === 0) throw new AppError(422, "empty", "There is nothing to charge for");
+
+  const shiftId = await openShift(tx, me.id, input.payments.some((p) => p.method === "cash"));
+  // Always lock items in the same order, so two tills selling the same things can't deadlock.
+  // "no key", because a refund's lines only need the item to exist and arrive in any order.
+  const ids = [...new Set(input.lines.flatMap((l) => l.itemId ?? []))];
+  const rows = await tx<{ id: string; name: string; unit: string; price: number; cost: number; taxRate: number; trackStock: boolean; active: boolean }[]>`
+    select id, name, unit, price, cost, tax_rate, track_stock, active from items
+    where id = any(${ids}::uuid[]) order by id for no key update`;
+  const customer = input.customerId ? await lockCustomer(tx, input.customerId) : undefined;
+  // Look again: the same request may have been waiting for these locks alongside this one, and won.
+  const twin = await replay(tx, input.id, requestHash);
+  if (twin) return { sale: twin, isNew: false };
+  if (customer && !customer.active) throw new AppError(409, "customer_gone", "This customer was removed. Choose another one.");
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const cart = input.lines.map((l) => {
+    const item = l.itemId ? byId.get(l.itemId) : undefined;
+    // What was agreed earlier, such as a dish already eaten, is still owed after the item stops being sold.
+    if (l.itemId && !(item?.active || (item && l.price !== undefined))) throw new AppError(409, "item_gone", "An item in this sale is no longer sold");
+    if (!item && (l.name === undefined || l.price === undefined)) throw new Error("A line without an item needs a name and a price");
+    return {
+      itemId: item?.id ?? null, name: l.name ?? item!.name, unit: l.unit ?? item?.unit ?? "", qty: l.qty,
+      price: l.price ?? item!.price, cost: item?.cost ?? 0, taxRate: l.taxRate ?? item?.taxRate ?? 0, trackStock: item?.trackStock ?? false,
+    };
+  });
+
+  // Past this, adding up a report would overflow, and a sale can't be edited afterwards.
+  if (cart.some((l) => l.cost > 0 && l.qty > (MAX_MONEY / l.cost) * QTY)) throw new AppError(422, "bad_amount", "This bill is too large. Check the quantities.");
+  let priced;
+  try {
+    priced = priceCart(cart, input.discount, pricesIncludeTax);
+  } catch (e) {
+    if (e instanceof RangeError) throw new AppError(422, "bad_amount", e.message);
+    throw e;
+  }
+  if (priced.total !== input.expectedTotal) {
+    throw new AppError(409, "price_changed", "Prices changed. Check the new total and try again.");
+  }
+  if (discountNeedsManager(priced.discount, priced.subtotal) && !can(me, "sales.discount")) {
+    throw new AppError(403, "discount_limit", "A discount this large needs a manager");
+  }
+
+  const notCash = input.payments.filter((p) => p.method !== "cash").reduce((n, p) => n + p.tendered, 0);
+  const cash = input.payments.find((p) => p.method === "cash");
+  const cashDue = priced.total - notCash;
+  if (cashDue < 0) throw new AppError(422, "overpaid", "Card and wallet payments are more than the total");
+  if ((cash?.tendered ?? 0) < cashDue) throw new AppError(422, "underpaid", "The payment does not cover the total");
+  if (cash && cashDue === 0) throw new AppError(422, "overpaid", "No cash is due");
+
+  const onAccount = input.payments.find((p) => p.method === "account")?.tendered ?? 0;
+  if (onAccount > 0 && !customer) throw new AppError(422, "no_customer", "Choose the customer whose account this goes on");
+  if (onAccount > 0 && customer!.balance + onAccount > customer!.creditLimit && !can(me, "customers.manage")) {
+    throw new AppError(403, "credit_limit", "This is over the customer's credit limit. A manager can allow it.");
+  }
+
+  const inserted = await tx`insert into sales (id, request_hash, shift_id, branch_id, staff_id, customer_id, note, subtotal, discount, tax, total)
+    values (${input.id}, ${requestHash}, ${shiftId}, ${me.branchId}, ${me.id}, ${input.customerId ?? null}, ${input.note ?? ""},
+      ${priced.subtotal}, ${priced.discount}, ${priced.tax}, ${priced.total})
+    on conflict (id) do nothing returning id`;
+  if (inserted.length === 0) return { sale: (await replay(tx, input.id, requestHash))!, isNew: false };
+
+  await tx`insert into sale_lines ${tx(cart.map((l, i) => ({
+    saleId: input.id, position: i, itemId: l.itemId, name: l.name, unit: l.unit, qty: l.qty,
+    unitPrice: l.price, unitCost: l.cost, taxRate: l.taxRate, ...priced.lines[i]!,
+  })))}`;
+  if (input.payments.length > 0) {
+    await tx`insert into payments ${tx(input.payments.map((p) => ({
+      saleId: input.id, method: p.method, tendered: p.tendered, reference: p.reference,
+      amount: p.method === "cash" ? cashDue : p.tendered,
+    })))}`;
+  }
+  // In item order, like refunds, so the two can't deadlock on the stock rows.
+  const goods = cart.filter((l) => l.trackStock).toSorted((a, b) => (a.itemId! < b.itemId! ? -1 : 1));
+  if (goods.length > 0) {
+    await tx`insert into stock_movements ${tx(goods.map((l) => ({
+      itemId: l.itemId, branchId: me.branchId, kind: "sale", qty: -l.qty, saleId: input.id, staffId: me.id,
+    })))}`;
+  }
+  if (priced.discount > 0) await audit(tx, me.id, "sale.discount", input.id, { discount: priced.discount });
+  return { sale: (await getSale(tx, input.id))!, isNew: true };
+}
+
+/** Runs inside the transaction of every new sale or refund made at the till. Throw an AppError to stop it. */
+export type OnSale = (tx: Tx, sale: Sale, context: { me: Me; extra: unknown }) => Promise<void>;
+
+export function salesRoutes(app: FastifyInstance, sql: Db, onSale?: OnSale): void {
+  /** Sales in a branch this person may look after. */
+  const inReach = (me: Me) => { const at = visibleBranch(me); return at ? sql`and branch_id = ${at}` : sql``; };
+
   app.post("/api/sales", { config: { permission: "sales.create" } }, async (req, reply) => {
-    const body = z.object({
-      id: z.uuid(),
+    const { extra, ...body } = z.object({
+      ...billInput,
       lines: z.array(z.object({ itemId: z.uuid(), qty: z.int().min(1).max(MAX_QTY) })).min(1).max(500),
-      discount: money.default(0),
-      expectedTotal: money,
-      payments: z.array(z.object({
-        method: z.enum(paymentMethods), tendered: money.min(1), reference: z.string().trim().max(80).default(""),
-      })).max(paymentMethods.length),
-    }).refine((b) => new Set(b.payments.map((p) => p.method)).size === b.payments.length, "Use each payment method once")
-      .parse(req.body);
-    const requestHash = createHash("sha256").update(JSON.stringify([req.me.id, body])).digest();
-    const { pricesIncludeTax } = await getSettings(sql);
-
-    const earlier = await replay(sql, body.id, requestHash);
-    if (earlier) return earlier;
-
+      extra: z.unknown().optional(),
+    }).parse(req.body);
     const sale = await sql.begin(async (tx) => {
-      const shiftId = await openShift(tx, req.me.id);
-      // Always lock items in the same order, so two tills selling the same things can't deadlock.
-      // "no key", because a refund's lines only need the item to exist and arrive in any order.
-      const ids = [...new Set(body.lines.map((l) => l.itemId))];
-      const rows = await tx<(Item & { cost: number })[]>`select id, name, unit, price, cost, tax_rate from items
-        where id = any(${ids}::uuid[]) and active order by id for no key update`;
-      const byId = new Map(rows.map((r) => [r.id, r]));
-      const cart = body.lines.map((l) => {
-        const item = byId.get(l.itemId);
-        if (!item) throw new AppError(409, "item_gone", "An item in this sale is no longer sold");
-        return { item, price: item.price, qty: l.qty, taxRate: item.taxRate };
-      });
-
-      let priced;
-      try {
-        priced = priceCart(cart, body.discount, pricesIncludeTax);
-      } catch (e) {
-        if (e instanceof RangeError) throw new AppError(422, "bad_amount", e.message);
-        throw e;
-      }
-      if (priced.total !== body.expectedTotal) {
-        throw new AppError(409, "price_changed", "Prices changed. Check the new total and try again.");
-      }
-      if (discountNeedsManager(priced.discount, priced.subtotal) && !can(req.me.role, "sales.discount")) {
-        throw new AppError(403, "discount_limit", "A discount this large needs a manager");
-      }
-
-      const byCard = body.payments.filter((p) => p.method !== "cash").reduce((n, p) => n + p.tendered, 0);
-      const cash = body.payments.find((p) => p.method === "cash");
-      const cashDue = priced.total - byCard;
-      if (cashDue < 0) throw new AppError(422, "overpaid", "Card and wallet payments are more than the total");
-      if ((cash?.tendered ?? 0) < cashDue) throw new AppError(422, "underpaid", "The payment does not cover the total");
-      if (cash && cashDue === 0) throw new AppError(422, "overpaid", "No cash is due");
-
-      const inserted = await tx`insert into sales (id, request_hash, shift_id, staff_id, subtotal, discount, tax, total)
-        values (${body.id}, ${requestHash}, ${shiftId}, ${req.me.id},
-          ${priced.subtotal}, ${priced.discount}, ${priced.tax}, ${priced.total})
-        on conflict (id) do nothing returning id`;
-      if (inserted.length === 0) return replay(tx, body.id, requestHash);
-
-      await tx`insert into sale_lines ${tx(cart.map(({ item, qty }, i) => ({
-        saleId: body.id, position: i, itemId: item.id, name: item.name, unit: item.unit, qty,
-        unitPrice: item.price, unitCost: item.cost, taxRate: item.taxRate, ...priced.lines[i]!,
-      })))}`;
-      if (body.payments.length > 0) {
-        await tx`insert into payments ${tx(body.payments.map((p) => ({
-          saleId: body.id, method: p.method, tendered: p.tendered, reference: p.reference,
-          amount: p.method === "cash" ? cashDue : p.tendered,
-        })))}`;
-      }
-      await tx`insert into stock_movements ${tx(cart.map(({ item, qty }) => ({
-        itemId: item.id, kind: "sale", qty: -qty, saleId: body.id, staffId: req.me.id,
-      })))}`;
-      if (priced.discount > 0) await audit(tx, req.me.id, "sale.discount", body.id, { discount: priced.discount });
-      return getSale(tx, body.id);
+      const done = await charge(tx, req.me, { ...body, settles: extra ?? null });
+      if (done.isNew && onSale) await onSale(tx, done.sale, { me: req.me, extra });
+      return done.sale;
     });
     return reply.code(201).send(sale);
   });
@@ -132,12 +196,15 @@ export function salesRoutes(app: FastifyInstance, sql: Db): void {
       method: z.enum(paymentMethods),
       reason: z.string().trim().min(1, "Give a reason").max(200),
     }).refine((b) => new Set(b.lines.map((l) => l.lineId)).size === b.lines.length, "List each line once").parse(req.body);
-    const requestHash = createHash("sha256").update(JSON.stringify([req.me.id, saleId, body])).digest();
+    const requestHash = hashOf([req.me.id, saleId, body]);
 
     const refund = await sql.begin(async (tx) => {
-      const shiftId = await openShift(tx, req.me.id);
+      const saved = await replay(tx, body.id, requestHash);
+      if (saved) return saved;
+      const shiftId = await openShift(tx, req.me.id, body.method === "cash");
       // One refund at a time per sale, so the same goods can't be returned twice.
-      const [original] = await tx<{ refundOf: string | null }[]>`select refund_of from sales where id = ${saleId} for update`;
+      const [original] = await tx<{ refundOf: string | null; customerId: string | null }[]>`
+        select refund_of, customer_id from sales where id = ${saleId} ${inReach(req.me)} for update`;
       if (!original) throw notFound("Sale");
       if (original.refundOf) throw new AppError(409, "is_refund", "A refund cannot be refunded");
       const earlier = await replay(tx, body.id, requestHash);
@@ -155,8 +222,18 @@ export function salesRoutes(app: FastifyInstance, sql: Db): void {
       });
       const sum = (key: "subtotal" | "discount" | "tax" | "total") => lines.reduce((n, l) => n + l[key], 0);
 
-      await tx`insert into sales (id, request_hash, refund_of, shift_id, staff_id, subtotal, discount, tax, total, reason)
-        values (${body.id}, ${requestHash}, ${saleId}, ${shiftId}, ${req.me.id},
+      if (body.method === "account") {
+        if (!original.customerId) throw new AppError(422, "no_customer", "This sale has no customer account to refund to");
+        await lockCustomer(tx, original.customerId);
+      } else {
+        // Hand back no more money than came in: goods sold on account go back to the account.
+        const [paid] = await tx<{ n: number }[]>`select coalesce(sum(p.amount), 0)::bigint as n from payments p join sales s on s.id = p.sale_id
+          where (s.id = ${saleId} or s.refund_of = ${saleId}) and p.method <> 'account'`;
+        if (sum("total") > paid!.n) throw new AppError(409, "not_paid", "This was sold on account. Refund it to the customer's account.");
+      }
+
+      await tx`insert into sales (id, request_hash, refund_of, shift_id, branch_id, staff_id, customer_id, subtotal, discount, tax, total, reason)
+        values (${body.id}, ${requestHash}, ${saleId}, ${shiftId}, ${req.me.branchId}, ${req.me.id}, ${original.customerId},
           ${-sum("subtotal")}, ${-sum("discount")}, ${-sum("tax")}, ${-sum("total")}, ${body.reason})`;
       for (const [position, l] of lines.entries()) {
         await tx`insert into sale_lines (sale_id, position, item_id, refund_of_line, name, unit, qty, unit_price, unit_cost,
@@ -169,96 +246,33 @@ export function salesRoutes(app: FastifyInstance, sql: Db): void {
         await tx`insert into payments (sale_id, method, amount, tendered)
           values (${body.id}, ${body.method}, ${-sum("total")}, ${-sum("total")})`;
       }
-      const byItem = lines.toSorted((a, b) => (a.line.itemId < b.line.itemId ? -1 : 1));
-      await tx`insert into stock_movements ${tx(byItem.map((l) => ({
-        itemId: l.line.itemId, kind: "refund", qty: l.qty, saleId: body.id, reason: body.reason, staffId: req.me.id,
-      })))}`;
+      // Only goods that left the shelf with this sale go back on it. Item order keeps two refunds from deadlocking.
+      await tx`insert into stock_movements (item_id, branch_id, kind, qty, sale_id, reason, staff_id)
+        select l.item_id, ${req.me.branchId}, 'refund', -l.qty, ${body.id}, ${body.reason}, ${req.me.id}
+        from sale_lines l where l.sale_id = ${body.id}
+          and exists (select from stock_movements m where m.sale_id = ${saleId} and m.item_id = l.item_id) order by l.item_id`;
       await audit(tx, req.me.id, "sale.refund", saleId, { refundId: body.id, total: sum("total"), reason: body.reason });
-      return getSale(tx, body.id);
+      const refunded = (await getSale(tx, body.id))!;
+      if (onSale) await onSale(tx, refunded, { me: req.me, extra: null });
+      return refunded;
     });
     return reply.code(201).send(refund);
   });
 
   app.get("/api/sales", { config: { permission: "sales.read" } }, async (req) => {
-    const range = dayRange.parse(req.query);
+    const { branch, ...range } = dayRange.extend({ branch: z.uuid().optional() }).parse(req.query);
     const { timezone } = await getSettings(sql);
-    const own = can(req.me.role, "sales.readAll") ? sql`` : sql`and s.staff_id = ${req.me.id}`;
+    const at = visibleBranch(req.me, branch);
     // shortcut: newest 500 only, add paging when a shop passes 500 sales in the range it looks at
-    return sql<SaleSummary[]>`
-      select s.id, s.number, s.at, f.name as staff_name, s.refund_of, s.reason, s.subtotal, s.discount, s.tax, s.total
-      from sales s join staff f on f.id = s.staff_id
-      where ${inDays(sql, range, timezone)} ${own} order by s.number desc limit 500`;
+    return sql<SaleSummary[]>`select ${summary(sql)} from ${joined(sql)}
+      where ${inDays(sql, range, timezone, "s.at")} ${at ? sql`and s.branch_id = ${at}` : sql``}
+        ${can(req.me, "sales.readAll") ? sql`` : sql`and s.staff_id = ${req.me.id}`} order by s.number desc limit 500`;
   });
 
   app.get("/api/sales/:id", { config: { permission: "sales.read" } }, async (req) => {
     const { id } = idParam.parse(req.params);
-    const [row] = await sql<{ staffId: string }[]>`select staff_id from sales where id = ${id}`;
-    if (!row || (row.staffId !== req.me.id && !can(req.me.role, "sales.readAll"))) throw notFound("Sale");
+    const [row] = await sql<{ staffId: string }[]>`select staff_id from sales where id = ${id} ${inReach(req.me)}`;
+    if (!row || (row.staffId !== req.me.id && !can(req.me, "sales.readAll"))) throw notFound("Sale");
     return getSale(sql, id);
   });
-}
-
-export function shiftRoutes(app: FastifyInstance, sql: Db): void {
-  const openShifts = (db: Db | Tx, which: ReturnType<typeof inDays>) => db<Shift[]>`
-    select h.id, f.name as staff_name, h.opened_at, h.opening_float, h.closed_at, h.counted, h.expected,
-      coalesce((select sum(p.amount) from payments p join sales s on s.id = p.sale_id
-        where s.shift_id = h.id and p.method = 'cash'), 0)::bigint as cash_sales,
-      coalesce((select sum(amount) from cash_movements where shift_id = h.id), 0)::bigint as cash_moved
-    from shifts h join staff f on f.id = h.staff_id
-    where ${which} and h.closed_at is null order by h.opened_at`;
-  const load = async (db: Db | Tx, staffId: string) => (await openShifts(db, sql`h.staff_id = ${staffId}`))[0] ?? null;
-
-  const close = (which: ReturnType<typeof inDays>, by: string, counted: number) => sql.begin(async (tx) => {
-    // Waits for any sale in progress on this shift, then blocks new ones.
-    await tx`select id from shifts h where ${which} and h.closed_at is null for update`;
-    const [shift] = await openShifts(tx, which);
-    if (!shift) throw new AppError(409, "no_shift", "This cash drawer is not open");
-    const expected = shift.openingFloat + shift.cashSales + shift.cashMoved;
-    const [closed] = await tx<{ closedAt: string }[]>`update shifts set closed_at = now(), counted = ${counted}, expected = ${expected}
-      where id = ${shift.id} returning closed_at`;
-    await audit(tx, by, "shift.close", shift.id, { name: shift.staffName, counted, expected, difference: counted - expected });
-    return { shift: { ...shift, closedAt: closed!.closedAt, counted, expected } };
-  });
-
-  // Wrapped, because an empty body is not valid JSON.
-  app.get("/api/shift", { config: { permission: "shift.use" } }, async (req) => ({ shift: await load(sql, req.me.id) }));
-
-  app.post("/api/shift/open", { config: { permission: "shift.use" } }, async (req, reply) => {
-    const { openingFloat } = z.object({ openingFloat: money }).parse(req.body);
-    await sql.begin(async (tx) => {
-      const [row] = await tx<{ id: string }[]>`insert into shifts (staff_id, opening_float)
-        values (${req.me.id}, ${openingFloat}) on conflict do nothing returning id`;
-      if (!row) throw new AppError(409, "shift_open", "Your cash drawer is already open");
-      await audit(tx, req.me.id, "shift.open", row.id, { openingFloat });
-    });
-    return reply.code(201).send({ shift: await load(sql, req.me.id) });
-  });
-
-  app.post("/api/shift/cash", { config: { permission: "shift.use" } }, async (req, reply) => {
-    const body = z.object({
-      id: z.uuid(), direction: z.enum(["in", "out"]), amount: money.min(1), reason: z.string().trim().min(1, "Give a reason").max(200),
-    }).parse(req.body);
-    await sql.begin(async (tx) => {
-      const shiftId = await openShift(tx, req.me.id);
-      const amount = body.direction === "in" ? body.amount : -body.amount;
-      const added = await tx`insert into cash_movements (id, shift_id, amount, reason, staff_id)
-        values (${body.id}, ${shiftId}, ${amount}, ${body.reason}, ${req.me.id}) on conflict (id) do nothing returning id`;
-      if (added.length > 0) return audit(tx, req.me.id, `cash.${body.direction}`, body.id, { amount, reason: body.reason });
-      const [saved] = await tx<{ shiftId: string; amount: number; reason: string }[]>`
-        select shift_id, amount, reason from cash_movements where id = ${body.id}`;
-      if (saved!.shiftId !== shiftId || saved!.amount !== amount || saved!.reason !== body.reason) throw alreadySaved();
-    });
-    return reply.code(201).send({ shift: await load(sql, req.me.id) });
-  });
-
-  const counting = z.object({ counted: money });
-  app.post("/api/shift/close", { config: { permission: "shift.use" } }, async (req) =>
-    close(sql`h.staff_id = ${req.me.id}`, req.me.id, counting.parse(req.body).counted));
-
-  // For a drawer whose owner went home, or was switched off, without closing it.
-  app.get("/api/shifts/open", { config: { permission: "shift.closeAny" } }, async (req) =>
-    (await openShifts(sql, sql`h.staff_id <> ${req.me.id}`)).map(({ id, staffName, openedAt }) => ({ id, staffName, openedAt })));
-
-  app.post("/api/shifts/:id/close", { config: { permission: "shift.closeAny" } }, async (req) =>
-    close(sql`h.id = ${idParam.parse(req.params).id}`, req.me.id, counting.parse(req.body).counted));
 }

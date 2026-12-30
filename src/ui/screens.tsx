@@ -1,20 +1,15 @@
-import { useId, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  AUDIT_PAGE, can, formatDecimal, parseDecimal, paymentMethods, refundShare, roles,
-  type Me, type PaymentMethod, type Report, type Role, type Sale, type SaleSummary, type Settings, type Shift,
+  AUDIT_PAGE, can, formatDecimal, parseDecimal, paymentMethods, refundShare,
+  type Branch, type Me, type Report, type Sale, type SaleSummary, type Settings, type Shift,
 } from "../shared/index.ts";
 import {
-  api, ApiError, Dialog, Field, Form, Loaded, Money, newId, useLang, useLoad, useMoney, useSettings, useToast, useWhen,
+  api, ApiError, Dialog, Field, Form, Loaded, Money, newId, readMoney, useLang, useLoad, useMoney, useSettings, useToast, useWhen,
 } from "./kit.tsx";
+import { PaidBy, Select } from "./customers.tsx";
+import { usePrinter, useReceiptRows } from "./print.ts";
 import { english } from "./phrases.ts";
-
-/** Reads a typed amount of money, or explains what is wrong with it. */
-export function readMoney(data: FormData, name: string): number {
-  const n = parseDecimal(String(data.get(name)), 2);
-  if (n === null) throw new Error("Enter an amount like 1250 or 1250.50");
-  return n;
-}
 
 // ---- Cash drawer
 
@@ -81,7 +76,7 @@ export function DrawerScreen({ me }: { me: Me }) {
         <CountDrawer title={t("Close drawer")} path="/shift/close" onClose={() => setOpen(undefined)}
           onDone={async (done) => { setOpen(undefined); setClosed(done); await shift.reload(); }} />
       )}
-      {can(me.role, "shift.closeAny") && <OtherDrawers onClosed={setClosed} />}
+      {can(me, "shift.closeAny") && <OtherDrawers onClosed={setClosed} />}
       {closed && <DrawerClosed shift={closed} onClose={() => setClosed(undefined)} />}
     </section>
   );
@@ -136,6 +131,7 @@ function DrawerClosed({ shift, onClose }: { shift: Shift; onClose: () => void })
       <dl className="ledger facts">
         <div><dt>{t("Starting cash")}</dt><dd><Money value={shift.openingFloat} /></dd></div>
         <div><dt>{t("Cash from sales")}</dt><dd><Money value={shift.cashSales} /></dd></div>
+        <div><dt>{t("Cash from customer accounts")}</dt><dd><Money value={shift.cashCollected} /></dd></div>
         <div><dt>{t("Cash added or taken out")}</dt><dd><Money value={shift.cashMoved} /></dd></div>
         <div><dt>{t("Should be in the drawer")}</dt><dd><Money value={shift.expected!} /></dd></div>
         <div><dt>{t("Cash counted")}</dt><dd><Money value={shift.counted!} /></dd></div>
@@ -159,12 +155,14 @@ function ReceiptPaper({ sale }: { sale: Sale }) {
       {settings.phone && <p><bdi dir="ltr">{settings.phone}</bdi></p>}
       {settings.taxNo && <p>{t("Tax no.")} <bdi dir="ltr">{settings.taxNo}</bdi></p>}
       <p className="meta"><bdi dir="ltr">#{sale.number}</bdi> <time>{when.full(sale.at)}</time></p>
+      {sale.note && <p className="meta"><bdi>{sale.note}</bdi></p>}
+      {sale.customerName && <p className="meta"><bdi>{sale.customerName}</bdi></p>}
       {sale.refundOf && <p className="meta">{t("Refund for an earlier sale")}</p>}
       <table>
         <tbody>
           {sale.lines.map((l) => (
             <tr key={l.id}>
-              <td><bdi>{l.name}</bdi><br /><bdi dir="ltr" className="num">{formatDecimal(l.qty, 3)} {l.unit} × {formatDecimal(l.unitPrice, 2)}</bdi></td>
+              <td><bdi>{l.itemId ? l.name : t(l.name)}</bdi><br /><bdi dir="ltr" className="num">{formatDecimal(l.qty, 3)} {l.unit} × {formatDecimal(l.unitPrice, 2)}</bdi></td>
               <td><bdi dir="ltr" className="num">{formatDecimal(l.subtotal, 2)}</bdi></td>
             </tr>
           ))}
@@ -187,16 +185,27 @@ function ReceiptPaper({ sale }: { sale: Sale }) {
 /** The receipt on screen, plus a hidden copy that is the only thing the printer sees. */
 export function Receipt({ sale }: { sale: Sale }) {
   const { t } = useLang();
+  const toast = useToast();
+  const printer = usePrinter();
+  const rows = useReceiptRows();
   return (
     <>
       <ReceiptPaper sale={sale} />
       {createPortal(<div className="print-only" aria-hidden="true"><ReceiptPaper sale={sale} /></div>, document.body)}
-      <button type="button" onClick={() => window.print()}>{t("Print receipt")}</button>
+      <button type="button" onClick={() => (printer.ready ? printer.print(rows(sale)).catch((e: Error) => toast(t(e.message))) : window.print())}>{t("Print receipt")}</button>
     </>
   );
 }
 
-function DayRange({ range, onChange }: { range: { from: string; to: string }; onChange: (range: { from: string; to: string }) => void }) {
+/** A drop-down of branches for someone who may see them all, once there is more than one. */
+function BranchChoice({ me, value, onChange }: { me: Me; value: string; onChange: (id: string) => void }) {
+  const { t } = useLang();
+  const branches = useLoad<Branch[]>("/branches");
+  if (!can(me, "branches.all") || (branches.data?.length ?? 0) < 2) return null;
+  return <Select label={t("Branch")} value={value} onChange={(e) => onChange(e.target.value)} options={[["", t("All branches")], ...branches.data!.map((b) => [b.id, b.name] as const)]} />;
+}
+
+export function DayRange({ range, onChange }: { range: { from: string; to: string }; onChange: (range: { from: string; to: string }) => void }) {
   const { t } = useLang();
   return (
     <div className="range">
@@ -207,7 +216,7 @@ function DayRange({ range, onChange }: { range: { from: string; to: string }; on
     </div>
   );
 }
-function useDayRange() {
+export function useDayRange() {
   const today = useWhen().today();
   return useState({ from: today, to: today });
 }
@@ -216,11 +225,12 @@ export function SalesScreen({ me }: { me: Me }) {
   const { t } = useLang();
   const when = useWhen();
   const [range, setRange] = useDayRange();
-  const sales = useLoad<SaleSummary[]>(`/sales?from=${range.from}&to=${range.to}`);
+  const [branch, setBranch] = useState("");
+  const sales = useLoad<SaleSummary[]>(`/sales?from=${range.from}&to=${range.to}${branch && `&branch=${branch}`}`);
   const [picked, setPicked] = useState<string>();
   return (
     <section>
-      <div className="title"><h1>{t("Sales")}</h1><DayRange range={range} onChange={setRange} /></div>
+      <div className="title"><h1>{t("Sales")}</h1><div className="range"><BranchChoice me={me} value={branch} onChange={setBranch} /><DayRange range={range} onChange={setRange} /></div></div>
       <Loaded from={sales}>{(rows) => rows.length === 0 ? <p className="quiet">{t("No sales on these days.")}</p> : (
         <div className="scroll"><table className="ledger rows">
           <thead><tr><th>{t("Receipt")}</th><th>{t("Time")}</th><th>{t("Staff")}</th><th className="end">{t("Total")}</th></tr></thead>
@@ -250,7 +260,7 @@ function SaleDialog({ id, me, onClose, onChange }: { id: string; me: Me; onClose
         : (
           <>
             <Receipt sale={s} />
-            {can(me.role, "sales.refund") && !s.refundOf && s.lines.some((l) => l.returned < l.qty)
+            {can(me, "sales.refund") && !s.refundOf && s.lines.some((l) => l.returned < l.qty)
               && <button type="button" onClick={() => setRefunding(true)}>{t("Refund items")}</button>}
           </>
         )}</Loaded>
@@ -284,31 +294,22 @@ function RefundForm({ sale, onDone }: { sale: Sale; onDone: () => Promise<void> 
           aria-label={`${line.name}: ${t("Quantity to return")}`} hint={t("{n} left to return", { n: `${formatDecimal(line.qty - line.returned, 3)} ${line.unit}` })}
           onChange={(e) => setTyped({ ...typed, [line.id]: e.target.value })} />
       ))}
-      <PaymentChoice legend={t("Pay back by")} />
+      <PaidBy legend={t("Pay back by")} methods={paymentMethods.filter((m) => m !== "account" || sale.customerId)} />
       <Field label={t("Reason")} name="reason" required maxLength={200} />
     </Form>
   );
 }
 
-function PaymentChoice({ legend }: { legend: string }) {
-  const { t } = useLang();
-  return (
-    <fieldset className="choices">
-      <legend>{legend}</legend>
-      {paymentMethods.map((m: PaymentMethod) => <label key={m}><input type="radio" name="method" value={m} defaultChecked={m === "cash"} />{t(m)}</label>)}
-    </fieldset>
-  );
-}
-
 // ---- Reports
 
-export function ReportsScreen() {
+export function ReportsScreen({ me }: { me: Me }) {
   const { t } = useLang();
+  const [branch, setBranch] = useState("");
   const [range, setRange] = useDayRange();
-  const report = useLoad<Report>(`/reports?from=${range.from}&to=${range.to}`);
+  const report = useLoad<Report>(`/reports?from=${range.from}&to=${range.to}${branch && `&branch=${branch}`}`);
   return (
     <section>
-      <div className="title"><h1>{t("Reports")}</h1><DayRange range={range} onChange={setRange} /></div>
+      <div className="title"><h1>{t("Reports")}</h1><div className="range"><BranchChoice me={me} value={branch} onChange={setBranch} /><DayRange range={range} onChange={setRange} /></div></div>
       <Loaded from={report}>{(r) => (
         <div className="report">
           <dl className="ledger facts">
@@ -319,6 +320,9 @@ export function ReportsScreen() {
           </dl>
           {r.byMethod.length > 0 && <div><h2>{t("How people paid")}</h2><dl className="ledger facts">
             {r.byMethod.map((m) => <div key={m.method}><dt>{t(m.method)}</dt><dd><Money value={m.amount} /></dd></div>)}
+          </dl></div>}
+          {r.collected.length > 0 && <div><h2>{t("Paid towards accounts")}</h2><dl className="ledger facts">
+            {r.collected.map((m) => <div key={m.method}><dt>{t(m.method)}</dt><dd><Money value={m.amount} /></dd></div>)}
           </dl></div>}
           {r.topItems.length > 0 && <div><h2>{t("Best sellers")}</h2><table className="ledger rows">
             <thead><tr><th>{t("Item")}</th><th className="end">{t("Quantity")}</th><th className="end">{t("Total")}</th></tr></thead>
@@ -336,11 +340,14 @@ export function ReportsScreen() {
 
 // ---- Staff, settings, activity
 
-interface StaffRow extends Me { active: boolean }
+interface StaffRow { id: string; code: string; name: string; role: string; active: boolean; branchId: string }
 
 export function StaffScreen() {
   const { t } = useLang();
   const staff = useLoad<StaffRow[]>("/staff");
+  const roles = useLoad<string[]>("/roles");
+  const branches = useLoad<Branch[]>("/branches");
+  const open = branches.data?.filter((b) => b.active) ?? [];
   const [editing, setEditing] = useState<StaffRow | "new">();
   const row = editing === "new" ? undefined : editing;
   return (
@@ -362,7 +369,7 @@ export function StaffScreen() {
         <Dialog title={t(row ? "Edit staff" : "Add staff")} onClose={() => setEditing(undefined)}>
           <Form submit={t("Save")} onSubmit={async (data) => {
             const secret = String(data.get("secret"));
-            const fields = { name: data.get("name"), role: data.get("role") as Role, ...(secret ? { secret } : {}) };
+            const fields = { name: data.get("name"), role: data.get("role"), ...(open.length > 1 ? { branchId: data.get("branchId") } : {}), ...(secret ? { secret } : {}) };
             if (row) await api("PATCH", `/staff/${row.id}`, { ...fields, active: data.has("active") });
             else await api("POST", "/staff", { ...fields, code: data.get("code") });
             setEditing(undefined);
@@ -371,8 +378,9 @@ export function StaffScreen() {
             <Field label={t("Name")} name="name" defaultValue={row?.name} required maxLength={80} autoFocus />
             {!row && <Field label={t("Staff code")} name="code" required maxLength={32} autoCapitalize="none" dir="ltr" />}
             <fieldset className="choices"><legend>{t("Role")}</legend>
-              {roles.toReversed().map((r) => <label key={r}><input type="radio" name="role" value={r} defaultChecked={r === (row?.role ?? "cashier")} />{t(r)}</label>)}
+              {(roles.data ?? []).toReversed().map((r) => <label key={r}><input type="radio" name="role" value={r} defaultChecked={r === (row?.role ?? "cashier")} />{t(r)}</label>)}
             </fieldset>
+            {open.length > 1 && <Select label={t("Branch")} name="branchId" defaultValue={row?.branchId} options={open.map((b) => [b.id, b.name])} />}
             <Field label={t(row ? "New PIN" : "PIN")} name="secret" type="password" autoComplete="new-password" minLength={6} required={!row} dir="ltr"
               hint={t(row ? "Leave empty to keep the current PIN." : "At least 6 characters.")} />
             {row && <label className="check"><input type="checkbox" name="active" defaultChecked={row.active} />{t("Can sign in")}</label>}
@@ -387,13 +395,14 @@ export function SettingsScreen() {
   const { t } = useLang();
   const { settings, reload } = useSettings();
   const toast = useToast();
-  const text = (name: Exclude<keyof Settings, "pricesIncludeTax">, label: string, max: number) =>
+  const printer = usePrinter();
+  const text = (name: Exclude<keyof Settings, "pricesIncludeTax" | "printerDots">, label: string, max: number) =>
     <Field label={label} name={name} defaultValue={settings[name]} maxLength={max} />;
   return (
     <section className="narrow">
       <h1>{t("Settings")}</h1>
       <Form submit={t("Save")} onSubmit={async (data) => {
-        await api("PUT", "/settings", { ...Object.fromEntries(data), pricesIncludeTax: data.has("pricesIncludeTax") });
+        await api("PUT", "/settings", { ...Object.fromEntries(data), pricesIncludeTax: data.has("pricesIncludeTax"), printerDots: Number(data.get("printerDots")) });
         await reload();
         toast(t("Saved"));
       }}>
@@ -405,49 +414,88 @@ export function SettingsScreen() {
         {text("currency", t("Currency code"), 3)}
         {text("timezone", t("Time zone"), 60)}
         <label className="check"><input type="checkbox" name="pricesIncludeTax" defaultChecked={settings.pricesIncludeTax} />{t("Prices already include tax")}</label>
+        <Field label={t("Receipt printer address")} name="printerHost" defaultValue={settings.printerHost} maxLength={15} dir="ltr" placeholder="192.168.1.50"
+          hint={t("For a thermal printer on your network. Leave empty to print through the browser.")} />
+        <Select label={t("Paper width")} name="printerDots" defaultValue={String(settings.printerDots)} options={[["576", "80 mm"], ["384", "58 mm"]]} />
       </Form>
+      {settings.printerHost && <button type="button" onClick={() => printer.print([{ center: settings.shopName, big: true }, { center: t("The printer works.") }])
+        .then(() => toast(t("Sent to the printer")), (e: Error) => toast(t(e.message)))}>{t("Print a test")}</button>}
+      <Branches />
     </section>
+  );
+}
+
+function Branches() {
+  const { t } = useLang();
+  const branches = useLoad<Branch[]>("/branches");
+  const [editing, setEditing] = useState<Branch | "new">();
+  const row = editing === "new" ? undefined : editing;
+  return (
+    <>
+      <div className="title"><h2>{t("Branches")}</h2><button type="button" onClick={() => setEditing("new")}>{t("Add branch")}</button></div>
+      <Loaded from={branches}>{(rows) => <dl className="ledger facts">{rows.map((b) => (
+        <div key={b.id}><dt><bdi>{b.name}</bdi> {!b.active && <span className="tag">{t("Closed")}</span>}</dt>
+          <dd><button type="button" className="link" onClick={() => setEditing(b)} aria-label={`${t("Edit")} ${b.name}`}>{t("Edit")}</button></dd></div>
+      ))}</dl>}</Loaded>
+      {editing && (
+        <Dialog title={t(row ? "Edit branch" : "Add branch")} onClose={() => setEditing(undefined)}>
+          <Form submit={t("Save")} onSubmit={async (data) => {
+            if (row) await api("PATCH", `/branches/${row.id}`, { name: data.get("name"), active: data.has("active") });
+            else await api("POST", "/branches", { name: data.get("name") });
+            setEditing(undefined);
+            await branches.reload();
+          }}>
+            <Field label={t("Name")} name="name" defaultValue={row?.name} required maxLength={80} autoFocus />
+            {row && <label className="check"><input type="checkbox" name="active" defaultChecked={row.active} />{t("Open for business")}</label>}
+          </Form>
+        </Dialog>
+      )}
+    </>
   );
 }
 
 interface AuditRow { id: number; at: string; staffName: string | null; action: string; detail: Record<string, unknown> }
 
 /** What each logged field is called, and how to read its number. Fields not listed are for support, not for the owner. */
-const auditFields: Record<string, { label: string; as: "money" | "quantity" | "text" }> = {
+const auditFields: Record<string, { label: string; as: "money" | "quantity" | "count" | "text" }> = {
   name: { label: "Name", as: "text" }, code: { label: "Staff code", as: "text" }, role: { label: "Role", as: "text" },
   price: { label: "Price", as: "money" }, cost: { label: "Cost", as: "money" }, qty: { label: "Stock change", as: "quantity" },
   stock: { label: "In stock", as: "quantity" }, total: { label: "Total", as: "money" }, discount: { label: "Discount", as: "money" },
   amount: { label: "Amount", as: "money" }, openingFloat: { label: "Starting cash", as: "money" }, counted: { label: "Cash counted", as: "money" },
   expected: { label: "Should be in the drawer", as: "money" }, difference: { label: "Difference", as: "money" }, reason: { label: "Reason", as: "text" },
   active: { label: "Active", as: "text" }, secret: { label: "PIN", as: "text" }, barcode: { label: "Barcode", as: "text" },
-  taxRate: { label: "Tax %", as: "quantity" }, shopName: { label: "Shop name", as: "text" },
+  taxRate: { label: "Tax %", as: "quantity" }, shopName: { label: "Shop name", as: "text" }, toBranch: { label: "To branch", as: "text" },
+  creditLimit: { label: "Credit limit", as: "money" }, phone: { label: "Phone", as: "text" }, category: { label: "Category", as: "text" },
+  added: { label: "Added", as: "count" }, updated: { label: "Updated", as: "count" }, printerHost: { label: "Receipt printer address", as: "text" },
 };
 
 function AuditDetail({ detail }: { detail: Record<string, unknown> }) {
-  const { t } = useLang();
+  const { t, labels } = useLang();
+  // A product names its own fields with labels such as "detail.table", or "money.fee" for an amount.
+  const own = (k: string) => [`detail.${k}`, `money.${k}`].find((key) => Object.hasOwn(labels, key));
+  const labelOf = (k: string) => auditFields[k]?.label ?? own(k)!;
   const money = useMoney();
   const before = detail.from as Record<string, unknown> | undefined;
   const after = (detail.to as Record<string, unknown> | undefined) ?? detail;
   const show = (key: string, value: unknown) => {
     if (typeof value === "boolean") return t(value ? "Yes" : "No");
     if (typeof value !== "number") return key === "role" ? t(String(value)) : String(value || "–");
-    return auditFields[key]!.as === "money" ? money(value) : formatDecimal(value, 3);
+    const as = auditFields[key]?.as ?? (Object.hasOwn(labels, `money.${key}`) ? "money" : "count");
+    return as === "money" ? money(value) : as === "count" ? String(value) : formatDecimal(value, 3);
   };
-  const changed = Object.keys(auditFields).filter((k) => k in after && after[k] !== "" && (!before || before[k] !== after[k]));
+  const changed = Object.keys(after).filter((k) => (Object.hasOwn(auditFields, k) || own(k)) && after[k] !== "" && (!before || before[k] !== after[k]));
   return (
     <ul>{changed.map((k) => (
-      <li key={k}><span>{t(auditFields[k]!.label)}</span>{" "}
+      <li key={k}><span>{t(labelOf(k))}</span>{" "}
         {before && <><del><bdi>{show(k, before[k])}</bdi></del>{" "}</>}<bdi>{show(k, after[k])}</bdi></li>
     ))}</ul>
   );
 }
 
-const auditActions = Object.keys(english).filter((k) => k === "login" || k.includes("."));
-
 export function ActivityScreen() {
-  const { t } = useLang();
+  const { t, labels } = useLang();
   const when = useWhen();
-  const selectId = useId();
+  const actions = Object.keys({ ...english, ...labels }).filter((k) => k === "login" || (k.includes(".") && !/^(detail|money)\./.test(k)));
   const [range, setRange] = useDayRange();
   const [action, setAction] = useState("");
   const [before, setBefore] = useState<number>();
@@ -457,13 +505,8 @@ export function ActivityScreen() {
       <div className="title">
         <h1>{t("Activity")}</h1>
         <div className="range">
-          <div className="field">
-            <label htmlFor={selectId}>{t("Action")}</label>
-            <select id={selectId} value={action} onChange={(e) => { setAction(e.target.value); setBefore(undefined); }}>
-              <option value="">{t("Everything")}</option>
-              {auditActions.map((a) => <option key={a} value={a}>{t(a)}</option>)}
-            </select>
-          </div>
+          <Select label={t("Action")} value={action} onChange={(e) => { setAction(e.target.value); setBefore(undefined); }}
+            options={[["", t("Everything")], ...actions.map((a) => [a, t(a)] as const)]} />
           <DayRange range={range} onChange={(next) => { setRange(next); setBefore(undefined); }} />
         </div>
       </div>

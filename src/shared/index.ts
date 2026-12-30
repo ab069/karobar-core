@@ -71,19 +71,31 @@ export function refundShare(paid: number, soldQty: number, already: number, qty:
   return mulDiv(paid, already + qty, soldQty) - mulDiv(paid, already, soldQty);
 }
 
-export const roles = ["owner", "manager", "cashier"] as const;
-export type Role = (typeof roles)[number];
-
-const cashier = ["items.read", "sales.create", "sales.read", "shift.use"] as const;
-const manager = [
-  ...cashier, "items.write", "items.cost", "stock.write", "sales.discount", "sales.refund",
-  "sales.readAll", "shift.closeAny", "reports.read", "audit.read",
+const cashier = [
+  "items.read", "sales.create", "sales.read", "shift.use", "customers.read", "customers.write",
 ] as const;
-const owner = [...manager, "staff.write", "settings.write"] as const;
+const manager = [
+  ...cashier, "items.write", "items.cost", "stock.write", "sales.discount", "sales.refund", "sales.readAll",
+  "shift.closeAny", "customers.manage", "reports.read", "audit.read",
+] as const;
+const owner = [...manager, "staff.write", "settings.write", "branches.all"] as const;
 
-export type Permission = (typeof owner)[number];
-export const permissionsOf: Record<Role, readonly Permission[]> = { owner, manager, cashier };
-export const can = (role: Role, permission: Permission) => permissionsOf[role].includes(permission);
+export type CorePermission = (typeof owner)[number];
+/** Products add their own, such as "orders.write". The server refuses to start if a route names one no role has. */
+export type Permission = CorePermission | (string & {});
+export type Roles = Record<string, readonly Permission[]>;
+
+/** The core's roles plus the product's. The owner may do everything any role may. */
+export function mergeRoles(product: Roles = {}): Roles {
+  const core: Roles = { owner, manager, cashier };
+  const merged: Roles = {};
+  for (const role of new Set([...Object.keys(core), ...Object.keys(product)])) {
+    merged[role] = [...new Set([...(core[role] ?? []), ...(product[role] ?? [])])];
+  }
+  merged.owner = [...new Set(Object.values(merged).flat())];
+  return merged;
+}
+export const can = (me: Pick<Me, "permissions">, permission: Permission) => me.permissions.includes(permission);
 
 /** The largest discount a cashier may give without a manager, in thousandths of a percent. */
 export const CASHIER_DISCOUNT_LIMIT = 10_000;
@@ -93,37 +105,61 @@ export const discountNeedsManager = (discount: number, subtotal: number) =>
 /** How many activity entries the server sends at a time. */
 export const AUDIT_PAGE = 100;
 
-export const paymentMethods = ["cash", "card", "wallet"] as const;
+/** "account" puts it on the customer's khata. */
+export const paymentMethods = ["cash", "card", "wallet", "bank", "account"] as const;
 export type PaymentMethod = (typeof paymentMethods)[number];
 
-export interface Me { id: string; code: string; name: string; role: Role }
+export interface Me { id: string; code: string; name: string; role: string; branchId: string; permissions: readonly Permission[] }
+export interface Branch { id: string; name: string; active: boolean }
 export interface Settings {
   shopName: string; address: string; phone: string; taxNo: string; receiptFooter: string;
   currency: string; timezone: string; pricesIncludeTax: boolean;
+  /** Private network address of a receipt printer, or empty to print through the browser. */
+  printerHost: string;
+  /** Dots across the paper: 576 for 80 mm, 384 for 58 mm. */
+  printerDots: 384 | 576;
 }
 export interface Item {
-  id: string; name: string; barcode: string | null; unit: string; price: number; taxRate: number;
-  reorderLevel: number; stock: number; active: boolean;
+  id: string; name: string; alias: string; barcode: string | null; unit: string; price: number; taxRate: number;
+  reorderLevel: number; active: boolean; category: string;
+  /** False for services, which never run out. */
+  trackStock: boolean;
+  /** What the caller's own branch has. */
+  stock: number;
   /** Only sent to staff with items.cost. */
   cost?: number;
 }
 export interface SaleLine extends Amounts {
-  id: string; itemId: string; name: string; unit: string; qty: number; unitPrice: number; taxRate: number;
+  id: string; itemId: string | null; name: string; unit: string; qty: number; unitPrice: number; taxRate: number;
   /** Units of this line already returned. */
   returned: number;
 }
 export interface Payment { method: PaymentMethod; amount: number; tendered: number; reference: string }
 export interface SaleSummary extends Amounts {
-  id: string; number: number; at: string; staffName: string; refundOf: string | null; reason: string | null;
+  id: string; number: number; at: string; staffName: string; refundOf: string | null; reason: string | null; note: string;
+  customerId: string | null; customerName: string | null; branchName: string;
+}
+export interface Customer {
+  id: string; name: string; phone: string; address: string; note: string; creditLimit: number; active: boolean;
+  /** What they owe the shop. Negative when they have paid in advance. */
+  balance: number;
+}
+export interface CustomerEntry {
+  id: string; at: string; staffName: string; kind: "sale" | "payment" | "adjust"; amount: number; note: string;
+  saleId: string | null; number: number | null; method: string | null;
 }
 export interface Sale extends SaleSummary { lines: SaleLine[]; payments: Payment[] }
 export interface Shift {
   id: string; staffName: string; openedAt: string; openingFloat: number; closedAt: string | null;
   counted: number | null; expected: number | null; cashSales: number; cashMoved: number;
+  /** Cash customers paid towards what they owe, less any paid back. */
+  cashCollected: number;
 }
 export interface Report {
   sales: number; refunds: number; subtotal: number; discount: number; tax: number; total: number; profit: number;
   byMethod: { method: PaymentMethod; amount: number }[];
+  /** Money customers paid towards their accounts. */
+  collected: { method: string; amount: number }[];
   byDay: { day: string; total: number }[];
   topItems: { name: string; unit: string; qty: number; total: number }[];
 }
@@ -148,4 +184,27 @@ export function formatDecimal(n: number, scale: number): string {
   // Money is read as rupees and paisa, so half a rupee is .50, never .5
   const shown = scale === 2 && fraction ? fraction.padEnd(2, "0") : fraction;
   return `${n < 0 ? "−" : ""}${whole}${shown ? `.${shown}` : ""}`;
+}
+
+/** Splits CSV text into rows of cells. Understands quotes, doubled quotes and line breaks inside quotes. */
+export function parseCsv(text: string): string[][] {
+  const rows: string[][] = [[]];
+  let cell = "";
+  let quoted = false;
+  const source = text.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n");
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i]!;
+    if (quoted) {
+      if (c !== '"') cell += c;
+      else if (source[i + 1] === '"') { cell += '"'; i++; }
+      else quoted = false;
+    } else if (c === '"' && cell === "") quoted = true;
+    else if (c === "," || c === "\n") {
+      rows.at(-1)!.push(cell);
+      cell = "";
+      if (c === "\n") rows.push([]);
+    } else cell += c;
+  }
+  rows.at(-1)!.push(cell);
+  return rows.filter((row) => row.some((v) => v.trim() !== ""));
 }

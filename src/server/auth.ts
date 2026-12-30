@@ -2,13 +2,14 @@ import { createHash, randomBytes } from "node:crypto";
 import { hash, verify } from "@node-rs/argon2";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { z } from "zod";
-import { can, roles, type Me, type Permission } from "../shared/index.ts";
-import { audit, type Db } from "./db.ts";
+import { can, type Me, type Permission, type Roles } from "../shared/index.ts";
+import { audit, type Db, type Tx } from "./db.ts";
 import { AppError, notFound } from "./errors.ts";
 
 declare module "fastify" {
   interface FastifyRequest { me: Me }
-  interface FastifyContextConfig { permission?: Permission | "public" | "signed-in" }
+  interface FastifyInstance { guarded: { method: string; url: string }[] }
+  interface FastifyContextConfig { permission?: Permission }
 }
 
 const COOKIE = "karobar_session";
@@ -33,12 +34,16 @@ export async function createOwner(sql: Db, input: { code: string; name: string; 
  * Every /api route must say who may call it. A route that doesn't stops the
  * server from starting, so a forgotten check can't become an open door.
  */
-export function protectRoutes(app: FastifyInstance, sql: Db): void {
+export function protectRoutes(app: FastifyInstance, sql: Db, roles: Roles): void {
+  const known = new Set<Permission>(["public", "signed-in", ...roles.owner!]);
   app.decorateRequest("me");
+  app.decorate("guarded", []);
   app.addHook("onRoute", (route) => {
-    if (route.url.startsWith("/api/") && !route.config?.permission) {
-      throw new Error(`${String(route.method)} ${route.url} does not declare a permission`);
-    }
+    if (!route.url.startsWith("/api/")) return;
+    const needed = route.config?.permission;
+    if (!needed) throw new Error(`${String(route.method)} ${route.url} does not declare a permission`);
+    if (!known.has(needed)) throw new Error(`${String(route.method)} ${route.url} needs "${needed}", which no role has`);
+    for (const method of [route.method].flat()) if (method !== "HEAD") app.guarded.push({ method, url: route.url });
   });
   app.addHook("onRequest", async (req) => {
     const needed = req.routeOptions.config.permission;
@@ -48,24 +53,25 @@ export function protectRoutes(app: FastifyInstance, sql: Db): void {
       throw new AppError(403, "bad_origin", "Request did not come from the app");
     }
     if (needed === "public") return;
-    req.me = await whoIs(sql, req);
-    if (needed !== "signed-in" && !can(req.me.role, needed)) {
+    req.me = await whoIs(sql, req, roles);
+    if (needed !== "signed-in" && !can(req.me, needed)) {
       throw new AppError(403, "forbidden", "Your role does not allow this");
     }
   });
 }
 
-async function whoIs(sql: Db, req: FastifyRequest): Promise<Me> {
+async function whoIs(sql: Db, req: FastifyRequest, roles: Roles): Promise<Me> {
   const token = req.cookies[COOKIE];
   const [me] = token
-    ? await sql<Me[]>`select s.id, s.code, s.name, s.role from sessions t join staff s on s.id = t.staff_id
+    ? await sql<Me[]>`select s.id, s.code, s.name, s.role, s.branch_id from sessions t join staff s on s.id = t.staff_id
         where t.token_hash = ${sha256(token)} and t.expires_at > now() and s.active`
     : [];
   if (!me) throw new AppError(401, "signed_out", "Sign in to continue");
-  return me;
+  return { ...me, permissions: roles[me.role] ?? [] };
 }
 
-export function authRoutes(app: FastifyInstance, sql: Db, secureCookies: boolean): void {
+export function authRoutes(app: FastifyInstance, sql: Db, secureCookies: boolean, roles: Roles): void {
+  const role = z.string().refine((r) => Object.hasOwn(roles, r), "Unknown role");
   const cookie = { path: "/", httpOnly: true, sameSite: "strict", secure: secureCookies } as const;
 
   app.post("/api/login", {
@@ -85,7 +91,7 @@ export function authRoutes(app: FastifyInstance, sql: Db, secureCookies: boolean
     if (!allowed) throw new AppError(429, "locked_out", "Too many wrong attempts. Try again in 15 minutes.");
 
     const [staff] = await sql<(Me & { secretHash: string })[]>`
-      select id, code, name, role, secret_hash from staff where code = ${body.code} and active`;
+      select id, code, name, role, branch_id, secret_hash from staff where code = ${body.code} and active`;
     const correct = await verify(staff?.secretHash ?? (await decoyHash), body.secret);
     if (!staff || !correct) {
       await audit(sql, staff?.id ?? null, "login.failed", null, { code: body.code });
@@ -104,7 +110,7 @@ export function authRoutes(app: FastifyInstance, sql: Db, secureCookies: boolean
       await audit(tx, staff.id, "login", null);
     });
     reply.setCookie(COOKIE, token, { ...cookie, maxAge: SESSION_HOURS * 3600 });
-    return { id: staff.id, code: staff.code, name: staff.name, role: staff.role } satisfies Me;
+    return { ok: true };
   });
 
   app.post("/api/logout", { config: { permission: "public" } }, async (req, reply) => {
@@ -116,17 +122,25 @@ export function authRoutes(app: FastifyInstance, sql: Db, secureCookies: boolean
 
   app.get("/api/me", { config: { permission: "signed-in" } }, async (req) => req.me);
 
-  const staffRow = sql`id, code, name, role, active`;
+  /** Someone in a closed branch could sign in and sell from a place nobody looks at. */
+  const inOpenBranch = async (tx: Tx, branchId: string) => {
+    const [branch] = await tx`select 1 from branches where id = ${branchId} and active for share`;
+    if (!branch) throw new AppError(409, "branch_closed", "This branch is closed. Choose another one.");
+  };
+  const staffRow = sql`id, code, name, role, active, branch_id`;
+
+  app.get("/api/roles", { config: { permission: "staff.write" } }, async () => Object.keys(roles));
 
   app.get("/api/staff", { config: { permission: "staff.write" } }, async () =>
     sql`select ${staffRow} from staff order by active desc, name`);
 
   app.post("/api/staff", { config: { permission: "staff.write" } }, async (req, reply) => {
-    const body = z.object({ code, name, role: z.enum(roles), secret }).parse(req.body);
+    const body = z.object({ code, name, role, secret, branchId: z.uuid().default(req.me.branchId) }).parse(req.body);
     const secretHash = await hash(body.secret);
     const row = await sql.begin(async (tx) => {
-      const [created] = await tx<{ id: string }[]>`insert into staff (code, name, role, secret_hash)
-        values (${body.code}, ${body.name}, ${body.role}, ${secretHash}) returning ${staffRow}`;
+      await inOpenBranch(tx, body.branchId);
+      const [created] = await tx<{ id: string }[]>`insert into staff (code, name, role, secret_hash, branch_id)
+        values (${body.code}, ${body.name}, ${body.role}, ${secretHash}, ${body.branchId}) returning ${staffRow}`;
       await audit(tx, req.me.id, "staff.create", created!.id, { code: body.code, role: body.role });
       return created;
     });
@@ -136,14 +150,19 @@ export function authRoutes(app: FastifyInstance, sql: Db, secureCookies: boolean
   app.patch("/api/staff/:id", { config: { permission: "staff.write" } }, async (req) => {
     const { id } = z.object({ id: z.uuid() }).parse(req.params);
     const { secret: newSecret, ...fields } = z.object({
-      name: name.optional(), role: z.enum(roles).optional(), active: z.boolean().optional(), secret: secret.optional(),
+      name: name.optional(), role: role.optional(), active: z.boolean().optional(), secret: secret.optional(), branchId: z.uuid().optional(),
     }).refine((b) => Object.keys(b).length > 0, "Nothing to change").parse(req.body);
     const change = { ...fields, ...(newSecret ? { secretHash: await hash(newSecret) } : {}) };
     return sql.begin(async (tx) => {
       // Lock the owners first, so two owners can't demote each other at the same moment.
       await tx`select id from staff where role = 'owner' order by id for update`;
-      const [row] = await tx`update staff set ${tx(change)} where id = ${id} returning ${staffRow}`;
+      if (fields.branchId) {
+        const [busy] = await tx`select 1 from shifts where staff_id = ${id} and closed_at is null and branch_id <> ${fields.branchId}`;
+        if (busy) throw new AppError(409, "shift_open", "Close this person's cash drawer before moving them to another branch");
+      }
+      const [row] = await tx<{ active: boolean; branchId: string }[]>`update staff set ${tx(change)} where id = ${id} returning ${staffRow}`;
       if (!row) throw notFound("Staff member");
+      if (row.active && (fields.active || fields.branchId)) await inOpenBranch(tx, row.branchId);
       const [owners] = await tx<{ n: number }[]>`select count(*)::int as n from staff where role = 'owner' and active`;
       if (owners!.n === 0) throw new AppError(409, "last_owner", "The shop needs at least one active owner");
       if (newSecret || fields.active === false) await tx`delete from sessions where staff_id = ${id}`;
