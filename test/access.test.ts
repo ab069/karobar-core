@@ -1,0 +1,120 @@
+import Fastify from "fastify";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { protectRoutes } from "../src/server/auth.ts";
+import { openShop, PIN, type Shop } from "./shop.ts";
+
+let shop: Shop;
+beforeAll(async () => { shop = await openShop(); });
+afterAll(() => shop.close());
+
+const none = "00000000-0000-0000-0000-000000000000";
+const day = "from=2026-01-01&to=2026-01-02";
+/** Every signed-in route, and the least powerful role that may use it. */
+const routes = [
+  ["GET", "/api/me", "cashier"], ["GET", "/api/settings", "cashier"], ["PUT", "/api/settings", "owner"],
+  ["GET", "/api/staff", "owner"], ["POST", "/api/staff", "owner"], ["PATCH", `/api/staff/${none}`, "owner"],
+  ["GET", "/api/items", "cashier"], ["POST", "/api/items", "manager"], ["PATCH", `/api/items/${none}`, "manager"],
+  ["POST", `/api/items/${none}/stock`, "manager"],
+  ["POST", "/api/sales", "cashier"], ["GET", `/api/sales?${day}`, "cashier"], ["GET", `/api/sales/${none}`, "cashier"],
+  ["POST", `/api/sales/${none}/refund`, "manager"],
+  ["GET", "/api/shift", "cashier"], ["POST", "/api/shift/open", "cashier"], ["POST", "/api/shift/cash", "cashier"],
+  ["POST", "/api/shift/close", "cashier"],
+  ["GET", `/api/reports?${day}`, "manager"], ["GET", `/api/audit?${day}`, "manager"],
+  ["GET", "/api/shifts/open", "manager"], ["POST", `/api/shifts/${none}/close`, "manager"],
+] as const;
+
+describe("who may call what", () => {
+  it("covers every route the server has", () => {
+    const listed = shop.app.printRoutes({ commonPrefix: false, method: undefined as never });
+    const paths = new Set(routes.map(([, url]) => url.split("?")[0]!.replace(none, ":id")));
+    for (const line of listed.match(/\/api\/[^\s(]*/g) ?? []) {
+      if (!["/api/login", "/api/logout", "/api/health"].includes(line)) expect(paths, line).toContain(line);
+    }
+  });
+
+  it.each(routes)("%s %s needs at least %s", async (method, url, least) => {
+    const anonymous = await shop.app.inject({ method, url, headers: { "x-karobar": "1" } });
+    expect(anonymous.statusCode).toBe(401);
+    const order = ["cashier", "manager", "owner"];
+    for (const role of order) {
+      const res = await (await shop.as(role))(method, url, method === "GET" ? undefined : {});
+      if (order.indexOf(role) < order.indexOf(least)) expect(res.status, role).toBe(403);
+      else expect([401, 403], role).not.toContain(res.status);
+    }
+  });
+
+  it("will not start with a route that forgot its permission", () => {
+    const app = Fastify();
+    protectRoutes(app, shop.sql);
+    expect(() => app.get("/api/oops", async () => "open")).toThrow("does not declare a permission");
+  });
+});
+
+describe("signing in", () => {
+  const login = (code: string, secret: string) =>
+    shop.app.inject({ method: "POST", url: "/api/login", headers: { "x-karobar": "1" }, payload: { code, secret } });
+
+  it("sets a cookie scripts cannot read and other sites cannot send", async () => {
+    const [cookie] = (await login("owner", PIN)).cookies;
+    expect(cookie).toMatchObject({ httpOnly: true, secure: true, sameSite: "Strict", path: "/" });
+  });
+
+  it("refuses changes that did not come from the app", async () => {
+    const res = await shop.app.inject({ method: "POST", url: "/api/login", payload: { code: "owner", secret: PIN } });
+    expect(res.json()).toMatchObject({ code: "bad_origin" });
+  });
+
+  it("locks a code after five wrong guesses, even sent all at once", async () => {
+    const guesses = await Promise.all(Array.from({ length: 12 }, () => login("cashier2", "wrong-pin")));
+    expect(guesses.filter((r) => r.statusCode === 401)).toHaveLength(5);
+    expect((await login("cashier2", PIN)).statusCode).toBe(429);
+    expect((await login("cashier", PIN)).statusCode).toBe(200);
+  });
+
+  it("slows down one address trying many codes", async () => {
+    const tries = await Promise.all(Array.from({ length: 35 }, (_, i) => shop.app.inject({
+      method: "POST", url: "/api/login", headers: { "x-karobar": "1" }, remoteAddress: "10.0.0.9", payload: { code: `guess${i}`, secret: "x" },
+    })));
+    expect(tries.filter((r) => r.statusCode === 429)).toHaveLength(5);
+  });
+
+  it("is not fooled by an address the client made up", async () => {
+    const own = await openShop({ trustProxy: true });
+    const tries = await Promise.all(Array.from({ length: 35 }, (_, i) => own.app.inject({
+      method: "POST", url: "/api/login", remoteAddress: "10.0.0.2", payload: { code: `guess${i}`, secret: "x" },
+      headers: { "x-karobar": "1", "x-forwarded-for": `1.2.3.${i}, 10.0.0.9` },
+    })));
+    expect(tries.filter((r) => r.statusCode === 429)).toHaveLength(5);
+    await own.close();
+  });
+
+  it("answers the same way for an unknown code", async () => {
+    expect((await login("nobody", "wrong-pin")).json()).toEqual((await login("manager", "wrong-pin")).json());
+  });
+});
+
+describe("staff", () => {
+  it("signs someone out the moment they are switched off", async () => {
+    const owner = await shop.as("owner");
+    const made = await owner("POST", "/api/staff", { code: "temp", name: "Temp", role: "cashier", secret: PIN });
+    expect(made.status).toBe(201);
+    expect(JSON.stringify(made.body)).not.toContain("argon2");
+    const temp = await shop.as("temp");
+    await owner("PATCH", `/api/staff/${made.body.id}`, { active: false });
+    expect((await temp("GET", "/api/me")).status).toBe(401);
+  });
+
+  it("keeps at least one active owner", async () => {
+    const owner = await shop.as("owner");
+    const { body: me } = await owner("GET", "/api/me");
+    expect((await owner("PATCH", `/api/staff/${me.id}`, { role: "cashier" })).body.code).toBe("last_owner");
+    expect((await owner("PATCH", `/api/staff/${me.id}`, { active: false })).body.code).toBe("last_owner");
+  });
+});
+
+it("hides cost prices from cashiers", async () => {
+  await shop.item({ name: "Secret margin" });
+  const { body } = await (await shop.as("cashier"))("GET", "/api/items");
+  expect(body.length).toBeGreaterThan(0);
+  expect(JSON.stringify(body)).not.toContain("cost");
+});
