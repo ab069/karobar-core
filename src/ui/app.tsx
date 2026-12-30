@@ -27,6 +27,9 @@ function LanguageSwitch() {
     : <button type="button" className="plain" lang="en" onClick={() => setLang("en")}>English</button>;
 }
 
+/** The tabs of one browser share one sign-in, so they are signed out together. */
+const tabs = new BroadcastChannel("karobar:signed-out");
+
 function Gate({ product, pages, signOut }: { product: string; pages: Page[]; signOut: SignOut }) {
   const { t } = useLang();
   const [state, setState] = useState<{ me: Me; settings: Settings } | "signed-out" | Error>();
@@ -45,7 +48,11 @@ function Gate({ product, pages, signOut }: { product: string; pages: Page[]; sig
     void load();
     const signedOut = () => setState("signed-out");
     window.addEventListener("karobar:signed-out", signedOut);
-    return () => window.removeEventListener("karobar:signed-out", signedOut);
+    tabs.addEventListener("message", signedOut);
+    return () => {
+      window.removeEventListener("karobar:signed-out", signedOut);
+      tabs.removeEventListener("message", signedOut);
+    };
   }, [load]);
 
   if (!state) return <p className="quiet center" role="status">{t("Loading")}</p>;
@@ -55,6 +62,7 @@ function Gate({ product, pages, signOut }: { product: string; pages: Page[]; sig
     <SettingsContext value={{ settings: state.settings, reload: load }}>
       <Frame me={state.me} pages={pages.filter((p) => can(state.me, p.needs))} onSignOut={() => signOut(async () => {
         await api("POST", "/logout");
+        tabs.postMessage(null);
         setState("signed-out");
       })} />
     </SettingsContext>

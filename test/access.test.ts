@@ -134,3 +134,21 @@ it("hides cost prices from cashiers", async () => {
   expect(body.length).toBeGreaterThan(0);
   expect(JSON.stringify(body)).not.toContain("cost");
 });
+
+it("answers what the database refuses in words, and hides the rest", async () => {
+  const own = await openShop({ routes: (app, sql) => {
+    app.get("/api/refuse/:code", { config: { permission: "public" } }, async (req) => {
+      const { code } = req.params as { code: string };
+      await sql.unsafe(`do $$ begin raise exception 'The room is closed' using errcode = '${code}'; end $$`);
+    });
+  } });
+  const ask = async (code: string) => {
+    const { status, body } = await (await own.as("owner"))("GET", `/api/refuse/${code}`);
+    return [status, body.code, body.message.includes("The room is closed")];
+  };
+  expect(await ask("KB409")).toEqual([409, "refused", true]);
+  expect(await ask("40P01")).toEqual([409, "busy", false]);
+  expect(await ask("23P01")).toEqual([409, "overlap", false]);
+  expect(await ask("P0001")).toEqual([500, "server_error", false]);
+  await own.close();
+});

@@ -32,6 +32,7 @@ export const urdu: Record<string, string> = {
   "Only the newest {n} are shown.": "صرف تازہ ترین {n} دکھائے گئے ہیں۔",
   "More people match. Type more of the name, or the phone number.": "اور لوگ بھی ملتے ہیں۔ نام کا مزید حصہ یا فون نمبر لکھیں۔",
   "more than was sold": "جتنا بیچا تھا اس سے زیادہ ہے",
+  "Someone else was saving at the same moment. Nothing was saved. Try again.": "اسی لمحے کوئی اور بھی محفوظ کر رہا تھا۔ کچھ محفوظ نہیں ہوا۔ دوبارہ کوشش کریں۔",
   "That name, code or barcode is already in use": "یہ کوڈ یا بارکوڈ پہلے سے استعمال میں ہے",
   "The shop needs at least one active owner": "دکان میں کم از کم ایک فعال مالک ہونا ضروری ہے",
   "The count matches the stock already recorded": "گنتی درج شدہ اسٹاک کے برابر ہے",

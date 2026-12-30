@@ -84,6 +84,8 @@ export async function createServer(options: ServerOptions): Promise<{ app: Fasti
     // A rule a product keeps in the database itself: raise exception '...' using errcode = 'KB409'
     if ("code" in error && error.code === "KB409") return send(409, "refused", error.message);
     if ("code" in error && error.code === "23P01") return send(409, "overlap", "This overlaps something already saved. Load the page again and check the dates.");
+    // Two saves waited for each other, and the database undid this one.
+    if ("code" in error && error.code === "40P01") return send(409, "busy", "Someone else was saving at the same moment. Nothing was saved. Try again.");
     if ("code" in error && error.code === "23503") return send(409, "missing", "Something this refers to does not exist");
     // The database could not hold a value: a sum beyond its range, or a character text can't contain.
     if ("code" in error && /^22...$/.test(error.code ?? "")) return send(400, "invalid", "A number is too large, or a text has a character that can't be saved");
