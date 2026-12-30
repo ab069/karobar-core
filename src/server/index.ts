@@ -16,6 +16,8 @@ import { reportRoutes } from "./reports.ts";
 import { salesRoutes, type OnSale } from "./sales.ts";
 import { shiftRoutes } from "./shifts.ts";
 
+/** Argon2id, for a product with PINs of its own. */
+export { hash, verify } from "@node-rs/argon2";
 export { createOwner } from "./auth.ts";
 export { createItem, itemColumns, updateItem } from "./catalog.ts";
 export { dayRange, getSettings, idParam, inDays, MAX_MONEY, money, visibleBranch } from "./common.ts";

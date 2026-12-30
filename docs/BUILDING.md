@@ -28,6 +28,8 @@
 
 **Two people at once.** Read a row `for update` before deciding anything from it, in the same transaction as the change. Back each rule with the database where it can hold it: a unique index, an exclusion constraint, a `check`. Lock rows in id order.
 
+**Signing out.** `<App signOut={async (go) => …}>` runs before anyone is signed out. Use it to save what is still being typed, ask about the rest, and call `go()` to carry on.
+
 **Who may do what.** Every route names a permission, and `checkAccess` in the tests lists each one with the roles allowed. The owner may do everything. Roles you add get nothing from the core's cashier, so list what they need. Someone who works in one branch must get 404 for another branch's records: filter every query by `me.branchId`, or by `visibleBranch(me)` where the owner may see all. The activity log does this by itself: each entry stays with the branch its author was in at the time.
 
 **Receipt numbers** can skip one: a bill that was refused has used its number up. Sales can't be deleted, so a gap is never a missing sale.

@@ -198,7 +198,7 @@ export function Receipt({ sale }: { sale: Sale }) {
 }
 
 /** A drop-down of branches for someone who may see them all, once there is more than one. */
-function BranchChoice({ me, value, onChange }: { me: Me; value: string; onChange: (id: string) => void }) {
+export function BranchChoice({ me, value, onChange }: { me: Me; value: string; onChange: (id: string) => void }) {
   const { t } = useLang();
   const branches = useLoad<Branch[]>("/branches");
   if (!can(me, "branches.all") || (branches.data?.length ?? 0) < 2) return null;

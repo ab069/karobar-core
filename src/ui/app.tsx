@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useState, type ComponentType, type ReactNode } from "react";
 import { can, type Me, type Permission, type Settings } from "../shared/index.ts";
 import {
-  api, ApiError, Catch, Field, Form, LangProvider, Problem, SettingsContext, ToastProvider, useLang,
+  api, ApiError, Catch, Field, Form, LangProvider, Problem, SettingsContext, ToastProvider, useLang, useToast,
 } from "./kit.tsx";
 
 export interface Page { id: string; label: string; needs: Permission; screen: ComponentType<{ me: Me }> }
 
+/** Stands in front of the Sign out button. Nobody is signed out until it calls `go`, which throws if the server can't be reached. */
+export type SignOut = (go: () => Promise<void>) => Promise<void>;
+
 /** The frame around every product: sign-in, language, navigation, and the pages this person may open. */
-export function App({ product, pages, phrases, labels }: {
-  product: string; pages: Page[]; phrases?: Record<string, string>; labels?: Record<string, string>;
+export function App({ product, pages, phrases, labels, signOut }: {
+  product: string; pages: Page[]; phrases?: Record<string, string>; labels?: Record<string, string>; signOut?: SignOut;
 }) {
   return (
     <LangProvider {...(phrases ? { phrases } : {})} {...(labels ? { labels } : {})}>
-      <ToastProvider><Gate product={product} pages={pages} /></ToastProvider>
+      <ToastProvider><Gate product={product} pages={pages} signOut={signOut ?? ((go) => go())} /></ToastProvider>
     </LangProvider>
   );
 }
@@ -24,7 +27,7 @@ function LanguageSwitch() {
     : <button type="button" className="plain" lang="en" onClick={() => setLang("en")}>English</button>;
 }
 
-function Gate({ product, pages }: { product: string; pages: Page[] }) {
+function Gate({ product, pages, signOut }: { product: string; pages: Page[]; signOut: SignOut }) {
   const { t } = useLang();
   const [state, setState] = useState<{ me: Me; settings: Settings } | "signed-out" | Error>();
 
@@ -50,7 +53,10 @@ function Gate({ product, pages }: { product: string; pages: Page[] }) {
   if (state === "signed-out") return <SignIn product={product} onDone={load} />;
   return (
     <SettingsContext value={{ settings: state.settings, reload: load }}>
-      <Frame me={state.me} pages={pages.filter((p) => can(state.me, p.needs))} onSignOut={() => setState("signed-out")} />
+      <Frame me={state.me} pages={pages.filter((p) => can(state.me, p.needs))} onSignOut={() => signOut(async () => {
+        await api("POST", "/logout");
+        setState("signed-out");
+      })} />
     </SettingsContext>
   );
 }
@@ -84,8 +90,9 @@ function useHash(): string {
   return hash;
 }
 
-function Frame({ me, pages, onSignOut }: { me: Me; pages: Page[]; onSignOut: () => void }) {
+function Frame({ me, pages, onSignOut }: { me: Me; pages: Page[]; onSignOut: () => Promise<void> }) {
   const { t } = useLang();
+  const toast = useToast();
   const hash = useHash();
   const page = pages.find((p) => p.id === hash) ?? pages[0]!;
   const broken: ReactNode = (
@@ -103,7 +110,7 @@ function Frame({ me, pages, onSignOut }: { me: Me; pages: Page[]; onSignOut: () 
         <div className="who">
           <span><bdi>{me.name}</bdi></span>
           <LanguageSwitch />
-          <button type="button" className="plain" onClick={async () => { await api("POST", "/logout"); onSignOut(); }}>{t("Sign out")}</button>
+          <button type="button" className="plain" onClick={() => onSignOut().catch((e: Error) => toast(t(e.message)))}>{t("Sign out")}</button>
         </div>
       </header>
       <main><Catch key={page.id} message={broken}><page.screen me={me} /></Catch></main>
