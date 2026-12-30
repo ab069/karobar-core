@@ -54,6 +54,8 @@ export function protectRoutes(app: FastifyInstance, sql: Db, roles: Roles): void
     }
     if (needed === "public") return;
     req.me = await whoIs(sql, req, roles);
+    const person = req.headers["x-karobar-person"];
+    if (person && person !== req.me.id) throw new AppError(401, "signed_out", "Someone else signed in on this browser. Sign in again to continue.");
     if (needed !== "signed-in" && !can(req.me, needed)) {
       throw new AppError(403, "forbidden", "Your role does not allow this");
     }

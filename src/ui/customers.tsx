@@ -41,7 +41,8 @@ export function CustomerPicker({ label, value, onChange, required }: {
       {q !== "" && <Loaded from={found}>{(rows) => (
         <ul className="matches">{rows.slice(0, 6).map((c) => (
           <li key={c.id}><button type="button" onClick={() => onChange(c)}><bdi>{c.name}</bdi> <small className="num">{c.phone}</small></button></li>
-        ))}<li><button type="button" className="link" onClick={() => setAdding(true)}>{t("Add {name} as new", { name: typed.trim() })}</button></li></ul>
+        ))}{rows.length > 6 && <li className="quiet">{t("More people match. Type more of the name, or the phone number.")}</li>}
+          <li><button type="button" className="link" onClick={() => setAdding(true)}>{t("Add {name} as new", { name: typed.trim() })}</button></li></ul>
       )}</Loaded>}
       {adding && <CustomerForm name={typed.trim()} onClose={() => setAdding(false)} onSaved={(c) => { setAdding(false); onChange(c); }} />}
     </div>
@@ -105,7 +106,8 @@ export function CustomersScreen({ me }: { me: Me }) {
             <tr key={c.id}><td><button type="button" className="link" onClick={() => setOpen(c.id)}><bdi>{c.name}</bdi></button></td>
               <td><bdi dir="ltr" className="num">{c.phone}</bdi></td><td className="end"><Balance value={c.balance} /></td></tr>
           ))}</tbody>
-        </table></div>
+        </table>
+          {rows.length === 100 && <p className="quiet">{t("Only the first {n} are shown. Search to find the rest.", { n: 100 })}</p>}</div>
       )}</Loaded>
       {adding && <CustomerForm me={me} onClose={() => setAdding(false)} onSaved={(c) => { setAdding(false); setOpen(c.id); void list.reload(); }} />}
       {open && <CustomerDialog id={open} me={me} onClose={() => { setOpen(undefined); void list.reload(); }} />}
@@ -143,6 +145,7 @@ export function CustomerDialog({ id, me, onClose }: { id: string; me: Me; onClos
               <dd><Money value={e.amount} /></dd>
             </div>
           ))}</dl>}
+          {entries.length === 200 && <p className="quiet">{t("Only the newest {n} are shown.", { n: 200 })}</p>}
           {doing === "edit" && <CustomerForm customer={customer} me={me} onClose={() => setDoing(undefined)} onSaved={done} />}
           {(doing === "pay" || doing === "adjust") && <MoneyForm customer={customer} me={me} adjust={doing === "adjust"} onClose={() => { setDoing(undefined); void account.reload(); }} onDone={done} />}
         </>

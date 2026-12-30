@@ -66,6 +66,15 @@ describe("signing in", () => {
     expect(cookie).toMatchObject({ httpOnly: true, secure: true, sameSite: "Strict", path: "/" });
   });
 
+  it("saves nothing under the name of someone who signed in from another tab", async () => {
+    const [cookie] = (await login("cashier", PIN)).cookies;
+    const ask = (person: string) => shop.app.inject({ url: "/api/me", headers: { "x-karobar-person": person }, cookies: { karobar_session: cookie!.value } });
+    const idOf = async (code: string) => (await (await shop.as(code))("GET", "/api/me")).body.id as string;
+    const answers = [await ask(await idOf("cashier")), await ask(await idOf("manager"))];
+    expect(answers.map((r) => r.statusCode)).toEqual([200, 401]);
+    expect(answers.map((r) => r.headers["cache-control"])).toEqual(["no-store", "no-store"]);
+  });
+
   it("refuses changes that did not come from the app", async () => {
     const res = await shop.app.inject({ method: "POST", url: "/api/login", payload: { code: "owner", secret: PIN } });
     expect(res.json()).toMatchObject({ code: "bad_origin" });

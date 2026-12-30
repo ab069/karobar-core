@@ -92,6 +92,8 @@ export async function createServer(options: ServerOptions): Promise<{ app: Fasti
     return send(500, "server_error", "Something went wrong on the server. Nothing was saved.");
   });
 
+  // Names, balances and records must not stay behind on a shared computer.
+  app.addHook("onSend", async (req, reply) => { if (req.url.startsWith("/api/")) reply.header("cache-control", "no-store"); });
   const roles = mergeRoles(options.roles);
   protectRoutes(app, sql, roles);
   app.get("/api/health", { config: { permission: "public" } }, async () => {

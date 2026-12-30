@@ -242,7 +242,8 @@ export function SalesScreen({ me }: { me: Me }) {
               <td className="end">{s.refundOf && <span className="tag">{t("Refund")}</span>} <Money value={s.total} /></td>
             </tr>
           ))}</tbody>
-        </table></div>
+        </table>
+          {rows.length === 500 && <p className="quiet">{t("Only the newest {n} are shown. Choose fewer days to see the rest.", { n: 500 })}</p>}</div>
       )}</Loaded>
       {picked && <SaleDialog id={picked} me={me} onClose={() => setPicked(undefined)} onChange={sales.reload} />}
     </section>
@@ -479,8 +480,10 @@ function AuditDetail({ detail }: { detail: Record<string, unknown> }) {
   const own = (k: string) => [`detail.${k}`, `money.${k}`].find((key) => Object.hasOwn(labels, key));
   const labelOf = (k: string) => auditFields[k]?.label ?? own(k)!;
   const money = useMoney();
-  const before = detail.from as Record<string, unknown> | undefined;
-  const after = (detail.to as Record<string, unknown> | undefined) ?? detail;
+  // A product may log a plain "from" and "to" as fields of its own.
+  const part = (value: unknown) => (value && typeof value === "object" ? value as Record<string, unknown> : undefined);
+  const before = part(detail.from);
+  const after = part(detail.to) ?? detail;
   const show = (key: string, value: unknown) => {
     if (typeof value === "boolean") return t(value ? "Yes" : "No");
     if (typeof value !== "number") return key === "role" ? t(String(value)) : String(value || "–");
@@ -515,7 +518,7 @@ export function ActivityScreen() {
         </div>
       </div>
       <Loaded from={log}>{(rows) => rows.length === 0 ? <p className="quiet">{t("Nothing recorded on these days.")}</p> : (
-        <div className="scroll"><table className="ledger rows">
+        <div className="scroll" role="region" aria-label={t("Activity")} tabIndex={0}><table className="ledger rows">
           <thead><tr><th>{t("Time")}</th><th>{t("Staff")}</th><th>{t("Action")}</th><th>{t("Details")}</th></tr></thead>
           <tbody>{rows.map((a) => (
             <tr key={a.id}><td>{when.full(a.at)}</td><td><bdi>{a.staffName}</bdi></td><td>{t(a.action)}</td>

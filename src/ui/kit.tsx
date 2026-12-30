@@ -3,7 +3,7 @@ import {
   type ComponentProps, type FormEvent, type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { formatDecimal, parseDecimal, type Settings } from "../shared/index.ts";
+import { formatDecimal, parseDecimal, type Me, type Settings } from "../shared/index.ts";
 import { english, urdu } from "./phrases.ts";
 
 // ---- Talking to the server
@@ -27,19 +27,25 @@ export class ApiError extends Error {
   }
 }
 
+/** Who this tab belongs to. Tabs share one sign-in, so the server checks that it is still theirs before it saves anything under their name. */
+let person: string | undefined;
+
 export async function api<T>(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
+  if (path === "/login") person = undefined;
+  const from = { "x-karobar": "1", ...(person ? { "x-karobar-person": person } : {}) };
   let res: Response;
   try {
     res = await fetch(`/api${path}`, {
       method, signal: AbortSignal.timeout(15_000),
       ...(body === undefined
-        ? { headers: { "x-karobar": "1" } }
-        : { headers: { "x-karobar": "1", "content-type": "application/json" }, body: JSON.stringify(body) }),
+        ? { headers: from }
+        : { headers: { ...from, "content-type": "application/json" }, body: JSON.stringify(body) }),
     });
   } catch {
     throw new ApiError(0, "offline", "Can't reach the shop server. Check the network and try again.");
   }
   const data = await res.json().catch(() => null);
+  if (res.ok && path === "/me") person = (data as Me).id;
   if (res.ok) return data as T;
   if (res.status === 401 && data?.code === "signed_out") window.dispatchEvent(new Event("karobar:signed-out"));
   throw new ApiError(res.status, data?.code ?? "server_error", data?.message ?? "The server gave no clear answer. Check whether this was saved before you try again.");
