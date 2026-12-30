@@ -187,6 +187,21 @@ describe("branches", () => {
     expect((await boss("PATCH", `/api/staff/${staff.find((s) => s.code === "cashier2")!.id}`, { branchId: shut.id })).body.code).toBe("branch_closed");
     await own.close();
   });
+
+  it("keeps the activity log with the branch when a person moves", async () => {
+    const own = await openShop();
+    const [boss, mgr] = await Promise.all([own.as("owner"), own.as("manager")]);
+    const { body: city } = await boss("POST", "/api/branches", { name: "City" });
+    const { body: staff } = await boss("GET", "/api/staff");
+    const owner = staff.find((s: { code: string }) => s.code === "owner");
+    await own.sql`update staff set branch_id = ${city.id} where id = ${owner.id}`;
+    const seen = async () => JSON.stringify((await mgr("GET", `/api/audit?${today()}`)).body);
+    // The owner has gone to City, but what they did in Main is still Main's to read.
+    expect(await seen()).toContain("branch.create");
+    await own.sql`update staff set branch_id = ${city.id} where code = 'manager'`;
+    expect(await seen()).not.toContain("branch.create");
+    await own.close();
+  });
 });
 
 describe("importing items", () => {

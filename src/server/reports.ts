@@ -38,7 +38,7 @@ export function reportRoutes(app: FastifyInstance, sql: Db): void {
     return sql`select a.id, a.at, f.name as staff_name, a.action, a.entity_id, a.detail
       from (select * from audit_log where ${inDays(sql, query, timezone)}
         ${query.action ? sql`and action = ${query.action}` : sql``} ${query.before ? sql`and id < ${query.before}` : sql``}
-        ${can(req.me, "branches.all") ? sql`` : sql`and (staff_id is null or staff_id in (select id from staff where branch_id = ${req.me.branchId}))`}
+        ${can(req.me, "branches.all") ? sql`` : sql`and (staff_id is null or branch_id = ${req.me.branchId})`}
         order by id desc limit ${AUDIT_PAGE}) a left join staff f on f.id = a.staff_id order by a.id desc`;
   });
 }
